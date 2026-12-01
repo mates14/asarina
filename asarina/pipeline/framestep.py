@@ -80,7 +80,10 @@ RESAMPLE_MEM = 2.5e9   # [B] for the pixel maps being built at the same time
 STACK_MEM = 1.5e9      # [B] for a strip of the frame cube and its work arrays
 BOX_MIN = 15.0         # [arcmin] least half-size of a grid cut to the error box (calibration stars)
 BOX_ERR = 3.0          # the grid's half-size in error-box radii (GRB_ERR): the search goes beyond the box
-MIN_COVER = 0.5        # a bin is blank where less than this fraction of its frames covers the pixel
+MIN_COVER = 0.3        # a bin is blank where less than this fraction of its frames covers the pixel:
+                       # SBT C1/C2 are not aligned (a strip seen by one camera only is at 50 %), and
+                       # the first frames before a recentring miss the trigger (SBT 64563: 5 of the
+                       # first 8 frames off); 0.3 keeps the noise there within 1.8x of the full bin
 N_PART = 6          # partial coadds kept for the report's cutouts
 # outlier rejection (as pyrt.core.stack, which pyrt-combine uses): against the per-pixel
 # median of the sky-subtracted frames, noise from each frame's own rms and its signal
