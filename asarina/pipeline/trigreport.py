@@ -40,6 +40,7 @@ import time
 import warnings
 
 import numpy as np
+from pyrt.utils.time_utils import point_time
 
 SITE_DIR = {'D50': 'd50', 'SBT': 'sbt', 'FRAM-ORM': 'orm', 'FRAM-Auger': 'll'}
 REPORT_HOST = os.environ.get('TRIGREPORT_HOST', 'lascaux.asu.cas.cz')
@@ -51,6 +52,17 @@ TELEGRAM_CHAT = os.environ.get('TRIGREPORT_TELEGRAM_CHAT', 'private_chat_id')   
 ERRATIC_ZVAR = 10.0     # an ERRATIC source inside the box this significant and
 ERRATIC_MARGIN = 2.0    # [mag] this far above the limit is 'likely'
 HIGH_AIRMASS = 2.5      # from here on red stars brighten against a calibration made higher up
+FLARE_ZDECAY = 3.0      # a FLARE raises the status only when it decays this significantly and the
+                        # star has a colour: a constant excess is a blend, a saturated or uncoloured
+                        # star, the faint end's bias (ORM: 7 real flares 3.0-48.8 sigma, no false one >= 3)
+MARGIN_MIN = 0.5        # [mag] a steady candidate closer than this to its bins' limit is noise
+SPIKE_SIG = 5.0         # [sigma] a single isolated point this far off the rest of a quiet light curve
+SPIKE_QUIET = 4.0       # chi2/(n-1) of the rest below this: the 'trend' was that one point
+ACROSS_DMAG = 0.3       # [mag] (+3 sigma) change between observations of one trigger that counts
+ACROSS_STEADY = 0.15    # [mag] ... and within this (and 3 sigma) the source is steady across them
+ACROSS_RATIO = 1.5      # observations whose times since T0 differ by this factor (or ACROSS_MIN_S) compare
+ACROSS_MIN_S = 1800.0
+POOR_FWHM = {'FRAM-ORM': 14.0, 'FRAM-Auger': 10.0}   # [arcsec] about twice the usual: defocus, wind
                         # (FRAM-ORM 101827, X 3.8: five 'FLARE's 0.5-1 mag over quiescence)
 SCHEMA = 4          # report.json layout (2: fit, error parts, points, conditions, ids; 3: fit chi2_ndf, moon_illum/alt, repeatability floor;
                     # 4: candidates' lightcurve_steps, limits_steps)
@@ -109,7 +121,7 @@ def _lightcurve(bins_tables, ra, dec, t0):
         d = np.hypot((np.asarray(t['ALPHA_J2000']) - ra) * np.cos(np.radians(dec)),
                      np.asarray(t['DELTA_J2000']) - dec) * 3600
         i = int(np.argmin(d))
-        tm = (t.meta['JD'] + t.meta.get('EXPTIME', 0) / 2 / 86400 - t0) * 86400
+        tm = (point_time(t.meta['JD'], t.meta.get('EXPTIME', 0) / 86400, t0) - t0) * 86400
         if d[i] < MATCH:
             e = t['MAGERR_CALIB'][i]
             e = float(e) if e is not np.ma.masked and np.isfinite(e) else np.nan
@@ -127,7 +139,7 @@ def _points(bins_tables, ra, dec, t0, frames):
     out = []
     for t in bins_tables:
         half = t.meta.get('EXPTIME', 0) / 2
-        jd = t.meta['JD'] + half / 86400
+        jd = point_time(t.meta['JD'], 2 * half / 86400, t0)
         pt = dict(t=round((jd - t0) * 86400, 1), half_width=round(half, 1), mag=None, err=None,
                   floor=None, cm=None, limit=_f(t.meta.get('MAGLIMIT'), 2), filter=str(t.meta.get('FILTER', '')))
         if len(fjd):
@@ -207,7 +219,7 @@ def _extrap_list(r, t_last_s):
 
 
 def _limits(bins_tables, t0):
-    return [[round((t.meta['JD'] + t.meta.get('EXPTIME', 0) / 2 / 86400 - t0) * 86400, 1),
+    return [[round((point_time(t.meta['JD'], t.meta.get('EXPTIME', 0) / 86400, t0) - t0) * 86400, 1),
              round(float(t.meta.get('MAGLIMIT', np.nan)), 2)] for t in bins_tables]
 
 
@@ -221,12 +233,13 @@ def _f(x, nd=3):
 
 # ---------------------------------------------------------------- build
 
-def _known(cands, obs, stepdir):
+def _known(cands, obs, stepdir, radius=KNOWN_R):
     """Mark the steady candidates that are known objects the comparison catalogue (ATLAS-RefCat2:
     stars only) lacks - galaxies above all (GRB 190919A: three steady 'NEW' R ~ 17 objects 5-10
     box radii out, all Legacy Survey DR10 galaxies).  pyrt.core.deepfield.known_sources (Gaia DR3,
     Pan-STARRS or LS-DR10, ATLAS) for the whole field, cached in <obs>/known.ecsv; a candidate is
-    'known' when the brightest source's objects within KNOWN_R sum to within KNOWN_DMAG of it.
+    'known' when the brightest source's objects within radius (KNOWN_R, or the photometric aperture
+    when larger: what the aperture sums is what is compared) sum to within KNOWN_DMAG of it.
     Only steady ones: a variable light curve on a known object stays a candidate."""
     if not KNOWN or not cands:
         return
@@ -272,8 +285,8 @@ def _known(cands, obs, stepdir):
             continue
         d = np.hypot((kra - c['ra']) * np.cos(np.radians(c['dec'])), kde - c['dec']) * 3600
         best = None
-        for src in set(ksrc[d < KNOWN_R]):
-            m = (d < KNOWN_R) & (ksrc == src) & np.isfinite(kmag)
+        for src in set(ksrc[d < radius]):
+            m = (d < radius) & (ksrc == src) & np.isfinite(kmag)
             if m.any():
                 tot = -2.5 * np.log10(np.sum(10 ** (-0.4 * kmag[m])))
                 if best is None or tot < best[1]:
@@ -315,6 +328,139 @@ def _defects(cands, obs, stepdir):
                 c['defect'] = dict(chip_z=_f(zz, 1), drift_px=_f(drift, 1))
 
 
+def _clean_lc(points):
+    """(t, mag, err) arrays of the points with a measurement; err with the floor in quadrature."""
+    pts = [p for p in points if p.get('mag') is not None and p.get('err') is not None]
+    t = np.array([p['t'] for p in pts], float)
+    m = np.array([p['mag'] for p in pts], float)
+    e = np.array([np.hypot(p['err'], p.get('floor') or 0.0) for p in pts], float)
+    return t, m, np.maximum(e, 0.01)
+
+
+def _spike(points):
+    """True when the light curve is quiet but for isolated single points (a cosmic ray, a hot
+    pixel, a satellite in one bin): GRB 260619.091 at ORM, 15.4 in the first bin and a flat 17.7
+    after it was called TURNING."""
+    t, m, e = _clean_lc(points)
+    if len(m) < 5:
+        return False
+    dev = (m - np.median(m)) / e
+    out = np.abs(dev) > SPIKE_SIG
+    if not out.any():
+        return False
+    for i in np.nonzero(out)[0]:       # isolated: no neighbour off the same way
+        for j in (i - 1, i + 1):
+            if 0 <= j < len(m) and abs(dev[j]) > 3 and np.sign(dev[j]) == np.sign(dev[i]):
+                return False
+    r, er = m[~out], e[~out]
+    if len(r) < 4:
+        return False
+    w = 1 / er**2
+    mu = np.sum(w * r) / np.sum(w)
+    return float(np.sum(w * (r - mu) ** 2) / (len(r) - 1)) < SPIKE_QUIET
+
+
+def _siblings(obs, target):
+    """The other observations of the same target next to obs (one trigger observed in parts, or
+    again days later): [(obs dir, its last finished step)]."""
+    out = []
+    for d in sorted(glob.glob(os.path.join(os.path.dirname(os.path.abspath(obs)), '*'))):
+        if os.path.abspath(d) == os.path.abspath(obs) or not os.path.isdir(d):
+            continue
+        st = _steps(d)
+        if not st:
+            continue
+        try:
+            if str(_meta(st[-1]).get('TARGET')) != str(target):
+                continue
+        except Exception:
+            continue
+        out.append((d, st[-1]))
+    return out
+
+
+def _across(cands, sibs, t0, flt):
+    """Each uncatalogued candidate measured in the other observations of the trigger (their last
+    step's bins): c['across'] = list of {obs, t, mag, err, n, limit, filter} and c['across_verdict']
+    'fading' (fainter later, or gone below a limit deeper than it was, by ACROSS_DMAG + 3 sigma),
+    'brightening', or 'steady' (within ACROSS_STEADY and 3 sigma; observations ACROSS_RATIO apart in
+    time since T0, or ACROSS_MIN_S).  GRB
+    190919B at FRAM-LL: a steady 16.9 NEW in the first observation, 17.6 in the second, gone a
+    month later - the afterglow, which a rule against steady NEWs would have thrown away."""
+    from astropy.table import Table
+    if not sibs:
+        return
+    data = []
+    for d, st in sibs:
+        try:
+            bt = [Table.read(b, format='ascii.ecsv') for b in _bins(st)]
+        except Exception:
+            continue
+        if bt:
+            data.append((os.path.basename(d), bt))
+    for c in cands:
+        if c['kind'] != 'afterglow' or c.get('mag_mean') is None:
+            continue
+        t, m, e = _clean_lc(c.get('points') or [])
+        if not len(m):
+            continue
+        w = 1 / e**2
+        me, ee, tm = float(np.sum(w * m) / np.sum(w)), float(np.sqrt(1 / np.sum(w))), float(np.median(t))
+        res, verdict = [], set()
+        for name, bt in data:
+            lc = np.array([x for x in _lightcurve(bt, c['ra'], c['dec'], t0) if x[2] is not None and np.isfinite(x[2])],
+                          float).reshape(-1, 3)
+            lim = float(np.nanmedian([b.meta.get('MAGLIMIT', np.nan) for b in bt]))
+            ts = float(np.median([(point_time(b.meta['JD'], b.meta.get('EXPTIME', 0) / 86400, t0) - t0) * 86400 for b in bt]))
+            f2 = str(bt[0].meta.get('FILTER', ''))
+            item = dict(obs=name, t=_f(ts, 0), filter=f2, limit=_f(lim, 2), n=int(len(lc)), mag=None, err=None)
+            dm_min = ACROSS_DMAG + (0.3 if f2 != flt else 0.0)
+            if abs(ts - tm) < ACROSS_MIN_S and max(ts, tm) < ACROSS_RATIO * max(min(ts, tm), 1.0):
+                res.append(item)
+                continue
+            later = ts > tm
+            if len(lc) >= 3:
+                ww = 1 / np.maximum(lc[:, 2], 0.01) ** 2
+                m2, e2 = float(np.sum(ww * lc[:, 1]) / np.sum(ww)), float(np.sqrt(1 / np.sum(ww)))
+                item.update(mag=_f(m2), err=_f(e2))
+                d = m2 - me if later else me - m2          # > 0: fainter with time
+                s3 = 3 * np.hypot(ee, e2)
+                if d > dm_min + s3:
+                    verdict.add('fading')
+                elif d < -(dm_min + s3):
+                    verdict.add('brightening')
+                elif abs(d) <= max(ACROSS_STEADY, s3) and f2 == flt:
+                    verdict.add('steady')
+            elif np.isfinite(lim) and later and lim > me + dm_min + 0.5:
+                verdict.add('fading')                      # gone, where it would have shown
+            res.append(item)
+        if res:
+            c['across'] = res
+        if verdict:
+            c['across_verdict'] = ('fading' if verdict == {'fading'} else 'brightening' if verdict == {'brightening'}
+                                   else 'steady' if verdict == {'steady'} else 'mixed')
+
+
+def _demoted(c, wide):
+    """Why the candidate cannot set the status (None: it can)."""
+    if 'known' in c:
+        return 'known'
+    if 'defect' in c:
+        return 'defect'
+    if c.get('empty'):
+        return 'no light curve'
+    if c['kind'] == 'flare' and not ((c.get('red') or (c.get('colr') or 0) > 0) and (c.get('z_decay') or 0) >= FLARE_ZDECAY):
+        return 'constant excess or no colour'
+    if c.get('across_verdict') == 'steady':
+        return 'steady across the observations'
+    if c['kind'] == 'afterglow' and c.get('across_verdict') != 'fading' and c['cls'] in ('NEW', 'ERRATIC', 'SPIKE') \
+            and c.get('margin') is not None and c['margin'] < MARGIN_MIN:
+        return 'at the limit'
+    if wide and not _variable(c) and c.get('across_verdict') != 'fading':
+        return 'steady in a wide box'
+    return None
+
+
 def _cut(img, x, y, r):
     """(2r+1)^2 cutout centred on the pixel nearest (x, y), NaN outside the image."""
     ix, iy = int(round(x)), int(round(y))
@@ -327,8 +473,10 @@ def _cut(img, x, y, r):
 
 
 def plot_cutouts(items, deep, frames, path, t0=None, size=CUT, nframes=CUT_FRAMES):
-    """One row per (label, ra, dec): the deep image and nframes single frames spread over the
-    step, size arcmin square, each scaled on its own.  A real source is in the deep cutout and
+    """One row per (label, ra, dec): the deep image and the step's partial coadds (part<i>.fits
+    next to deep: the deep's bins in N_PART consecutive groups, their time span as the label) or,
+    without them, nframes single frames spread over the step, size arcmin square, each scaled on
+    its own.  A real source is in the deep cutout and
     (bright enough) in the frames at the circle; a bad pixel sits off it or in only a few frames
     (the pointing shifts every few frames), a blend or a galaxy shows its shape.  deep: FITS path;
     frames: FITS paths (the step's, in time order); t0: JD for the frame labels."""
@@ -339,19 +487,31 @@ def plot_cutouts(items, deep, frames, path, t0=None, size=CUT, nframes=CUT_FRAME
     from astropy.wcs import WCS
     if not items:
         return False
-    paths = [deep] + ([frames[i] for i in sorted(set(np.linspace(0, len(frames) - 1, min(nframes, len(frames)))
-                                                     .round().astype(int)))] if frames else [])
+    parts = sorted(glob.glob(os.path.join(os.path.dirname(deep), 'part[0-9]*.fits')),
+                   key=lambda p: int(os.path.basename(p)[4:-5]))
+    if parts:      # partial coadds of the step (framestep --mode combine): each 1/6 of the deep
+        paths = [deep] + parts
+    else:
+        paths = [deep] + ([frames[i] for i in sorted(set(np.linspace(0, len(frames) - 1, min(nframes, len(frames)))
+                                                         .round().astype(int)))] if frames else [])
     # one image at a time, only its cutouts kept (SBT 4k frames)
     cols = []
     for p in paths:
         if p is None or not os.path.exists(p):
             continue
         with fits.open(p, memmap=True) as h:
-            hd = h[0].header
+            hdu = next((x for x in h if x.data is not None), h[0])
+            hd = hdu.header
             jd = hd.get('JD')
-            lab = 'deep' if p == deep else (f"+{(jd - t0) * 86400:.0f} s" if t0 and jd else os.path.basename(p)[:14])
+            if p == deep:
+                lab = 'deep'
+            elif t0 and jd:
+                lab = f"+{(jd - t0) * 86400:.0f}" + (f"–{(jd + hd.get('EXPTIME', 0) / 86400 - t0) * 86400:.0f} s"
+                                                    if 'PARTBINS' in hd else ' s')
+            else:
+                lab = os.path.basename(p)[:14]
             w = WCS(hd)
-            img = h[0].data
+            img = hdu.data
             scale = np.sqrt(abs(np.linalg.det(w.pixel_scale_matrix))) * 3600
             r = max(5, int(size * 30 / scale))
             cuts = []
@@ -472,21 +632,34 @@ def build(obs):
         db, da = c.get('dist_box'), c.get('dist_arcmin')
         return (db is None and da is None) or (db is not None and db <= NEAR_BOX) or (da is not None and da <= NEAR_ARCMIN)
     wide = trig is not None and trig['errorbox'] * 60 > WIDE_BOX_ARCMIN
-    _known(cands, obs, last)
+    frames = _frames(last)
+    for c in cands:
+        c['points'] = _points(bins_last, c['ra'], c['dec'], t0, frames)
+        if not any(p.get('mag') is not None for p in c['points']):
+            c['empty'] = True      # the bins never matched it (ORM 50853: a 'likely' FLARE with no point)
+        elif c['kind'] == 'afterglow' and c['cls'] in ('FADING', 'RISING', 'TURNING', 'ERRATIC') and _spike(c['points']):
+            c['cls_search'], c['cls'] = c['cls'], 'SPIKE'
+    ape = np.nanmedian([t.meta.get('APERTURE', np.nan) * t.meta.get('PIXEL', np.nan) for t in bins_last])
+    _known(cands, obs, last, radius=max(KNOWN_R, float(ape)) if np.isfinite(ape) else KNOWN_R)
     _defects(cands, obs, last)
-    cands.sort(key=lambda c: ('defect' in c or 'known' in c, wide and not _variable(c), not near(c), c['cls'] not in clear,
+    _across(cands, _siblings(obs, meta.get('TARGET')), t0, str(meta.get('FILTER', '')))
+    for c in cands:
+        why = _demoted(c, wide)
+        if why:
+            c['demoted'] = why
+    cands.sort(key=lambda c: ('demoted' in c, not near(c), c['cls'] not in clear and c.get('across_verdict') != 'fading',
                               -(c['score'] or 0)))
     cands = cands[:N_CAND]
-    frames = _frames(last)
     for c in cands:
         c['id'] = _key(c)     # rounded position: the same for the same source in every step and telescope
         c['lightcurve'] = _lightcurve(bins_last, c['ra'], c['dec'], t0)
-        c['points'] = _points(bins_last, c['ra'], c['dec'], t0, frames)
         # every step's light curve: an early step often shows what the last one has averaged
         # away (or a hot pixel's early points, where the last one shows a steady star)
         c['lightcurve_steps'] = [[k, _lightcurve(bt, c['ra'], c['dec'], t0)] for k, bt in bins_steps]
-    best = cands[0] if cands and 'known' not in cands[0] and 'defect' not in cands[0] and not (wide and not _variable(cands[0])) else None
+    best = cands[0] if cands and 'demoted' not in cands[0] else None
     status = 'nothing' if best is None else ('candidate' if best['cls'] in ('NEW', 'ERRATIC', 'SPIKE', 'FLARE?') else 'likely')
+    if best is not None and best.get('across_verdict') == 'fading':
+        status = 'likely'          # fainter in the later observation, or gone: GRB 190919B
     if status == 'likely' and not near(best):
         # ordered, but far outside the error box: a variable star, not this trigger's
         # counterpart (FRAM LL 52007: TURNING 11' out of a 0.08' box; GRB 190919A: FADING
@@ -502,6 +675,10 @@ def build(obs):
         # with flares (GRB 250702F at D50, 19 sigma, 3.7 mag above the limit), not noise
         status = 'likely'
     caution = []
+    fw = step_info[-1].get('fwhm_arcsec') if step_info else None
+    if fw is not None and site in POOR_FWHM and fw >= POOR_FWHM[site]:
+        caution.append(f"poor images (FWHM {fw:.1f}\"): defocus or vibration - blends, shapes and "
+                       "excesses over the catalogue are not to be trusted")
     x = step_info[-1].get('airmass') if step_info else None
     if x is not None and x >= HIGH_AIRMASS:
         caution.append(f"high airmass ({x:.1f}): the colour of the extinction is not calibrated, "
@@ -509,7 +686,7 @@ def build(obs):
         if status == 'likely' and best['cls'] == 'FLARE':
             status = 'candidate'
 
-    rec = dict(caution=caution, schema=SCHEMA, units=dict(t='s since T0 (bin middle)', alpha='m = M + 2.5 alpha log10(t - T0), > 0 fading',
+    rec = dict(caution=caution, schema=SCHEMA, units=dict(t='s since T0: the log-mean of the bin\'s ends since T0 (the middle without a trigger)', half_width='s, half the bin\'s time span', alpha='m = M + 2.5 alpha log10(t - T0), > 0 fading',
                                            rate='mag/h, linear fit', margin='median bin limit - mean mag',
                                            cont='normalised light-curve length, 1 = noise, < 0.6 ordered',
                                            extrap='+dt min after the last point: [mag, total error]',
@@ -863,6 +1040,16 @@ def page(rec):
                              if kn else '')
         if c.get('defect'):
             cls += f"<br><span class=mut>stays on the chip (z {c['defect']['chip_z']}): a pixel defect</span>"
+        if c.get('cls_search'):
+            cls += f"<br><span class=mut>{e(c['cls_search'])} by one isolated point</span>"
+        for a in c.get('across') or []:
+            cls += (f"<br><span class=mut>{e(a['obs'])} (+{a['t']:.0f} s, {e(a['filter'])}): "
+                    + (f"{a['mag']:.2f}±{a['err']:.2f}" if a.get('mag') is not None else f"not seen, limit {a['limit']}")
+                    + "</span>")
+        if c.get('across_verdict'):
+            cls += f"<br><span class=mut>across the observations: {e(c['across_verdict'])}</span>"
+        if c.get('demoted') and c['demoted'] not in ('known', 'defect'):
+            cls += f"<br><span class=mut>does not count: {e(c['demoted'])}</span>"
         rows.append(f"<tr><td>{i + 1}</td><td>{cls}</td><td>{c['ra']:.5f} {c['dec']:+.5f}</td>"
                     f"<td>{_mag(c):.2f}</td><td>{e(_trend(c))}</td>"
                     f"<td>{e(ex)}</td><td>{(str(c['dist_arcmin']) + chr(39)) if c.get('dist_arcmin') is not None else ''}</td>"

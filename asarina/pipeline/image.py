@@ -27,7 +27,31 @@ CAMERA_CROPS = {
     'mi6167': np.s_[10:4108, 29:4127],
     'mi0008': np.s_[4:1476,  34:2218],
     'mi0315': np.s_[19:1218, 215:1414],   # Makak zenith camera
+    # FRAM-ORM C0 (G2-1000BI, CCD47-10) 1062x1026: DATASEC [1:1056,3:1026], the 6 columns
+    # right and 2 rows at the bottom are overscan - left in, they made 'sources' where only
+    # a few frames of a coadd covered (GRB 260619.091, EP 261003.010)
+    'mi2596': np.s_[2:1026, 0:1056],
 }
+
+# A master dark's pixel this far (robust sigma of the dark less its 5x5 median) from its
+# neighbours is a pixel whose dark is not to be trusted to the level a coadd needs: a hot pixel
+# at another level than in the frame (FRAM-LL: a 20000 ADU dark pixel left -9000 ADU and made
+# GRB 250129A's afterglow look like a chip defect), a cosmic ray the dark kept (GRB 240727.158:
+# an 80 sigma dark pixel under a 15 mag 'NEW').  They go into the frame's BADPIX: single-frame
+# photometry keeps them, the stacks (pyrt-combine) leave them out.
+DARK_BAD_SIGMA = 20.0
+
+
+def dark_faults(dark, nsig=DARK_BAD_SIGMA):
+    """(y, x) of the dark's pixels more than nsig robust sigma off the 5x5 median of the dark."""
+    from scipy.ndimage import median_filter
+    d = np.asarray(dark, np.float32)
+    r = d - median_filter(d, size=5, mode='nearest')
+    med = np.median(r)
+    s = 1.4826 * np.median(np.abs(r - med))
+    if not np.isfinite(s) or s <= 0:
+        return np.zeros(0, int), np.zeros(0, int)
+    return np.nonzero(np.abs(r - med) > nsig * s)
 
 logger = logging.getLogger(__name__)
 
@@ -640,6 +664,17 @@ class ImageProcessor:
                     logger.debug(f"  {output_name}: RTS pixels {rs['fixed']} fixed, {rs['unknown']} undecided")
                 else:
                     bad_yx = None
+
+                # The dark's own faults (DARK_BAD_SIGMA) join BADPIX
+                fy, fx = dark_faults(dark_data) if np.ndim(dark_data) == 2 else ((), ())
+                if len(fy):
+                    nx_ = dark_data.shape[1]
+                    if bad_yx is not None and len(bad_yx[0]):
+                        yx = np.unique(np.r_[np.asarray(bad_yx[0]) * nx_ + np.asarray(bad_yx[1]), fy * nx_ + fx])
+                        bad_yx = (yx // nx_, yx % nx_)
+                    else:
+                        bad_yx = (fy, fx)
+                    header['DARKBAD'] = (int(len(fy)), f'dark pixels > {DARK_BAD_SIGMA:g} sigma off: BADPIX')
 
                 # Perform calibration
                 calibrated = (data - dark_data) / flat_data

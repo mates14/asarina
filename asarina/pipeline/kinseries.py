@@ -359,7 +359,8 @@ def report_flares(obs, state):
         # the deep image of the older steps is not needed any more (the chart is the latest's)
         # (only those of earlier steps: a later one may be running right now, see run_step)
         newest = max(state.get('done', [k]))
-        for old in glob.glob(os.path.join(obs, 'step[0-9][0-9]', 'deep.fits')):
+        for old in glob.glob(os.path.join(obs, 'step[0-9][0-9]', 'deep.fits')) + \
+                glob.glob(os.path.join(obs, 'step[0-9][0-9]', 'part[0-9]*.fits')):
             if int(os.path.basename(os.path.dirname(old))[4:]) < newest:
                 os.remove(old)
         fa = os.path.join(obs, f"step{k:02d}", 'afterglow.txt')
@@ -381,7 +382,8 @@ def serve(root, args):
     for obs in sorted(glob.glob(os.path.join(root, 'obs', '*'))):
         if now - os.path.getmtime(os.path.join(obs, 'series')) > OBS_ACTIVE:
             # over: the copies of the calibrated frames go (4 MB each, ~150 per trigger)
-            for f in glob.glob(os.path.join(obs, 'step[0-9][0-9]', 'deep.fits')):
+            for f in glob.glob(os.path.join(obs, 'step[0-9][0-9]', 'deep.fits')) + \
+                    glob.glob(os.path.join(obs, 'step[0-9][0-9]', 'part[0-9]*.fits')):
                 os.remove(f)
             if os.path.isdir(os.path.join(obs, 'proj')):   # framestep's projection cache
                 shutil.rmtree(os.path.join(obs, 'proj'), ignore_errors=True)

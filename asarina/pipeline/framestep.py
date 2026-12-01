@@ -53,6 +53,7 @@ import argparse
 import concurrent.futures as cf
 import json
 import logging
+import glob
 import os
 import shutil
 import sys
@@ -80,6 +81,7 @@ STACK_MEM = 1.5e9      # [B] for a strip of the frame cube and its work arrays
 BOX_MIN = 15.0         # [arcmin] least half-size of a grid cut to the error box (calibration stars)
 BOX_ERR = 3.0          # the grid's half-size in error-box radii (GRB_ERR): the search goes beyond the box
 MIN_COVER = 0.5        # a bin is blank where less than this fraction of its frames covers the pixel
+N_PART = 6          # partial coadds kept for the report's cutouts
 # outlier rejection (as pyrt.core.stack, which pyrt-combine uses): against the per-pixel
 # median of the sky-subtracted frames, noise from each frame's own rms and its signal
 CLIP_HI, CLIP_LO = 4.0, 6.0
@@ -280,7 +282,7 @@ def _grow(b, it):
     return b
 
 
-def stack_strip(X, Sk, rms, kg, wts, groups, clip=True):
+def stack_strip(X, Sk, rms, kg, wts, groups, clip=True, levels=None):
     """Rows of the frame cube X (frames x rows x cols, flux on the first frame's zeropoint, NaN
     off a frame) and their skies Sk -> the weighted means of the frame groups (the bins and
     the deep image, wts the frames' exposure weights), the coverage of all the frames
@@ -294,7 +296,9 @@ def stack_strip(X, Sk, rms, kg, wts, groups, clip=True):
     the weighted mean of what passed.  A group whose frames are all rejected on a pixel keeps
     them there (a one-frame bin is never clipped).  The mean: of x over what passed, plus the
     weighted mean sky of all the frames covering the pixel (a rejection does not step the
-    level by that frame's sky offset)."""
+    level by that frame's sky offset).  levels (one sky level per frame): instead, the bin's
+    weighted mean of its frames' levels, one number - the background is flat, with no step where
+    the coverage changes (frames of different sky, a camera or pointing covering only part)."""
     import warnings
     n = X.shape[0]
     ok = np.isfinite(X)
@@ -333,6 +337,11 @@ def stack_strip(X, Sk, rms, kg, wts, groups, clip=True):
         wa = np.where(okg, wg, 0)
         ws, wsa = wk.sum(axis=0), wa.sum(axis=0)
         num = np.nansum(np.where(kg_, x[g], 0) * wk, axis=0)
+        if levels is not None:
+            lv = np.asarray(levels, np.float64)[g]
+            sky = np.float32(np.sum(lv * np.asarray(wts, np.float64)[g]) / max(np.sum(np.asarray(wts, np.float64)[g]), 1e-30))
+            out[j] = np.where(ws > 0, num / np.maximum(ws, 1e-30) + sky, 0)
+            continue
         sky = np.nansum(np.where(okg, Sk[g], 0) * wa, axis=0)
         out[j] = np.where(ws > 0, num / np.maximum(ws, 1e-30) + sky / np.maximum(wsa, 1e-30), 0)
     cov = np.where(ok, w, 0).sum(axis=0)
@@ -358,6 +367,9 @@ def bin_header(skel, frames, k, first_hdr):
     # the light curve point is at the middle of the exposure: EXPTIME = the time span
     # (a k-frame sum has k exposures' worth of signal, the zeropoint takes that)
     hdr['EXPTIME'] = (round(t1 - t0, 3), '[s] span of the binned frames')
+    # pyrt cat2det takes EXPOSURE over EXPTIME: the first frame's (20 s of a 49 s bin) put every
+    # multi-frame bin's point at its first frame (FRAM-LL GRB 250207A)
+    hdr['EXPOSURE'] = (round(t1 - t0, 3), '[s] span of the binned frames')
     hdr['FRMEXPT'] = (round(sum(f.exptime for f in frames), 3), '[s] summed exposure of the frames')
     hdr['NFRAMES'] = (len(frames), 'frames in this bin')
     hdr['FRAMES'] = (' '.join(f.stem[-6:] + f.camera for f in frames)[:68], 'stems (tail) and cameras')
@@ -394,6 +406,32 @@ def project_cached(f, skel, work, cache, keep=False):
         if os.path.exists(x) and not keep:
             os.remove(x)
     return path
+
+
+def write_partials(work, names, members, frames, skel):
+    """N_PART coadds of consecutive bins (their mean, the bins already on one grid): the report's
+    cutouts show them next to the deep image, each 1/N_PART of its depth - single frames could
+    not show what only the deep image had (FRAM-LL GRB 250725: a 16.9 NEW clear in the deep
+    cutout, nothing in any of the six frames).  work/part<i>.fits, compressed losslessly."""
+    import warnings
+    nb = len(names)
+    for i, grp in enumerate(np.array_split(np.arange(nb), min(N_PART, nb))):
+        if not len(grp):
+            continue
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            # each bin's own (flat) level out first: in twilight the bins' skies differ, and where
+            # one of them does not cover, its partner's level would show as a block
+            ims = [fits.getdata(f"{work}/{names[j]}.fits").astype(np.float32) for j in grp]
+            lev = [float(np.nanmedian(a)) for a in ims]
+            img = (np.nanmean([a - l for a, l in zip(ims, lev)], axis=0) + np.float32(np.mean(lev))).astype(np.float32)
+        fr = [frames[m] for j in grp for m in members[j]]
+        hdr = bin_header(skel, fr, len(fr), fr[0].hdr)
+        hdr['PARTBINS'] = (f"{grp[0] + 1}-{grp[-1] + 1}", 'bins in this partial coadd')
+        # lossless: astropy's noise-quantized RICE gave an all-NaN image of a twilight bin
+        fits.HDUList([fits.PrimaryHDU(), fits.CompImageHDU(data=img, header=hdr, compression_type='GZIP_2',
+                                                            quantize_level=0.0)]).writeto(
+            f"{work}/part{i + 1}.fits", overwrite=True)
 
 
 def combine_step(args, frames, members, wts, skel, shape, work, k, n, t):
@@ -449,7 +487,8 @@ def combine_step(args, frames, members, wts, skel, shape, work, k, n, t):
             X = np.stack([np.asarray(h[0].data[ya:yb], np.float32) * k_i for h, k_i in zip(hs, ks)])
             Sk = np.stack([_sky_at(sk[0], MESH, ya, yb, 0, shape[1]) for sk in skies])
             r = slice(y0 - ya, y0 - ya + (y1 - y0))
-            o, c, nr = stack_strip(X, Sk, [sk[1] for sk in skies], [sk[2] for sk in skies], wgt, groups, clip)
+            o, c, nr = stack_strip(X, Sk, [sk[1] for sk in skies], [sk[2] for sk in skies], wgt, groups, clip,
+                                   levels=[float(np.nanmedian(sk[0])) for sk in skies])
             out[:, y0:y1] = o[:, r]
             cov[y0:y1] = c[r]
             nrej[y0:y1] = nr[r]
@@ -474,6 +513,7 @@ def combine_step(args, frames, members, wts, skel, shape, work, k, n, t):
         fits.PrimaryHDU(data=img, header=hdr).writeto(f"{work}/{name}.fits", overwrite=True)
         names.append(name)
     log.info(f"{len(names)} bins stacked in {time.time() - t1:.1f}s")
+    write_partials(work, names, members, frames, skel)
 
     # the deep image: the bins (each the whole exposure of its frames) stacked with rejection
     t2 = time.time()
@@ -494,7 +534,7 @@ def combine_step(args, frames, members, wts, skel, shape, work, k, n, t):
         Sk = np.stack([_sky_at(sk[0], MESH, ya, yb, 0, shape[1]) for sk in skies])
         r = slice(y0 - ya, y0 - ya + (y1 - y0))
         o, _, nr = stack_strip(X, Sk, [sk[1] for sk in skies], [sk[2] for sk in skies], [1] * nb,
-                               [list(range(nb))], clip)
+                               [list(range(nb))], clip, levels=[float(np.nanmedian(sk[0])) for sk in skies])
         out[y0:y1] = o[0][r]
         nrej[y0:y1] = nr[r]
     for h in hs:
@@ -752,6 +792,8 @@ def main():
     # the deep image stays for the finding chart (trigreport); the runner keeps only the latest
     if os.path.exists(f"{work}/deep.fits"):
         shutil.copy(f"{work}/deep.fits", f"{outdir}/deep.fits")
+    for p in sorted(glob.glob(f"{work}/part[0-9]*.fits")):
+        shutil.copy(p, f"{outdir}/{os.path.basename(p)}")
     if not args.keep:
         shutil.rmtree(work, ignore_errors=True)
     return 0 if nok == len(bins) else 1
