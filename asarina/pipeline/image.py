@@ -39,19 +39,37 @@ CAMERA_CROPS = {
 # GRB 250129A's afterglow look like a chip defect), a cosmic ray the dark kept (GRB 240727.158:
 # an 80 sigma dark pixel under a 15 mag 'NEW').  They go into the frame's BADPIX: single-frame
 # photometry keeps them, the stacks (pyrt-combine) leave them out.
+# The dark's own sigma alone is no scale: a master dark of many exposures has 0.2 ADU (D50,
+# SBT), and 20 of it flagged every warm pixel (SBT mi6167: 217000, D50: 5000-94000) -- holes
+# in coadds of frames that do not dither.  So also DARK_BAD_NOISE times the frame's own noise:
+# a dark pixel matters when it is off by what the frame could show.
 DARK_BAD_SIGMA = 20.0
+DARK_BAD_NOISE = 5.0
 
 
-def dark_faults(dark, nsig=DARK_BAD_SIGMA):
-    """(y, x) of the dark's pixels more than nsig robust sigma off the 5x5 median of the dark."""
+def frame_noise(data):
+    """Robust per-pixel noise of a raw frame: MAD of the differences of horizontal neighbours / sqrt 2
+    (sky and read noise; stars and gradients hardly change it)."""
+    d = np.asarray(data, np.float32)
+    df = (d[:, 1::2][:, :d.shape[1] // 2] - d[:, 0::2][:, :d.shape[1] // 2]).ravel()
+    df = df[np.isfinite(df)]
+    if df.size == 0:
+        return np.nan
+    return float(1.4826 * np.median(np.abs(df - np.median(df))) / np.sqrt(2.0))
+
+
+def dark_faults(dark, nsig=DARK_BAD_SIGMA, floor=0.0):
+    """(y, x) of the dark's pixels more than max(nsig robust sigma, floor [ADU]) off the 5x5
+    median of the dark, and that threshold."""
     from scipy.ndimage import median_filter
     d = np.asarray(dark, np.float32)
     r = d - median_filter(d, size=5, mode='nearest')
     med = np.median(r)
     s = 1.4826 * np.median(np.abs(r - med))
     if not np.isfinite(s) or s <= 0:
-        return np.zeros(0, int), np.zeros(0, int)
-    return np.nonzero(np.abs(r - med) > nsig * s)
+        return (np.zeros(0, int), np.zeros(0, int)), np.nan
+    thr = max(nsig * s, floor if np.isfinite(floor) else 0.0)
+    return np.nonzero(np.abs(r - med) > thr), thr
 
 logger = logging.getLogger(__name__)
 
@@ -666,7 +684,10 @@ class ImageProcessor:
                     bad_yx = None
 
                 # The dark's own faults (DARK_BAD_SIGMA) join BADPIX
-                fy, fx = dark_faults(dark_data) if np.ndim(dark_data) == 2 else ((), ())
+                if np.ndim(dark_data) == 2:
+                    (fy, fx), dthr = dark_faults(dark_data, floor=DARK_BAD_NOISE * frame_noise(data))
+                else:
+                    fy, fx, dthr = (), (), np.nan
                 if len(fy):
                     nx_ = dark_data.shape[1]
                     if bad_yx is not None and len(bad_yx[0]):
@@ -674,7 +695,9 @@ class ImageProcessor:
                         bad_yx = (yx // nx_, yx % nx_)
                     else:
                         bad_yx = (fy, fx)
-                    header['DARKBAD'] = (int(len(fy)), f'dark pixels > {DARK_BAD_SIGMA:g} sigma off: BADPIX')
+                    header['DARKBAD'] = (int(len(fy)), 'dark pixels off their neighbours by > DARKTHR: BADPIX')
+                    header['DARKTHR'] = (round(float(dthr), 2), f'[ADU] max({DARK_BAD_SIGMA:g} sigma dark, '
+                                                                f'{DARK_BAD_NOISE:g} sigma frame)')
 
                 # Perform calibration
                 calibrated = (data - dark_data) / flat_data
