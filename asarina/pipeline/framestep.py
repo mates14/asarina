@@ -386,29 +386,58 @@ def project_cached(f, skel, work, cache, keep=False):
     """Frame f on the grid (pyrt-combine --skel of the frame alone: mProjectPP, flux
     conserving), NaN where it does not cover: cache/<stem>.fits, made once per observation and
     grid, reused by every later step.  Returns its path."""
-    import subprocess
     path = f"{cache}/{f.stem}.fits"
     if os.path.exists(path):
         return path
-    tmp, wtmp = f"{work}/{f.stem}-proj.fits", f"{work}/{f.stem}-projw.fits"
-    cmd = ['pyrt-combine', '--skel', f"{work}/skel.hdr", '-u', '--no-selection', '--num-processes', '1',
-           '-W', wtmp, '-o', tmp, f.path]
-    r = subprocess.run(cmd, cwd=work, capture_output=True, text=True)
-    if r.returncode or not os.path.exists(tmp):
-        with open(f"{work}/{f.stem}-proj.log", 'w') as lf:
-            lf.write(' '.join(cmd) + '\n' + r.stdout + r.stderr)
-        raise RuntimeError(f"pyrt-combine (projection) failed for {f.stem}, see {f.stem}-proj.log")
-    img = fits.getdata(tmp).astype(np.float32)
-    if os.path.exists(wtmp):
-        img[~(fits.getdata(wtmp) > 0)] = np.nan
+    img = project_frame(f.path, f"{work}/skel.hdr", work, f.stem, keep)
     h = fits.Header()
     h['PROJOF'] = (os.path.basename(f.path), 'frame projected onto the observation grid')
     fits.PrimaryHDU(data=img, header=h).writeto(path + '.tmp', overwrite=True, output_verify='silentfix')
     os.replace(path + '.tmp', path)
-    for x in (tmp, wtmp):
-        if os.path.exists(x) and not keep:
-            os.remove(x)
     return path
+
+
+def project_frame(fpath, skel_hdr, work, stem, keep=False):
+    """One frame onto the grid in this process, as `pyrt-combine --skel -u --no-selection` of
+    the frame alone gave it (mImgtbl + mAdd of one image = the image where its area > 0): its
+    BADPIX blank, mProjectPP (via pyrt.cli.mProjectPX.run, ZPN converted there), NaN where the
+    projected area is 0.  A pyrt-combine per frame cost a second Python start-up, a weighted
+    copy, mImgtbl and mAdd for nothing: ~3-4 s of a ~4 s projection."""
+    from pyrt.cli.mProjectPX import run as mproject
+    from pyrt.utils import badpix
+    with fits.open(fpath) as hl:
+        data = np.array(hl[0].data, dtype=np.float32)   # scaled: BZERO/BSCALE leave the header
+        hdr = hl[0].header.copy()
+    by, bx = badpix.from_header(hdr)
+    if len(by) and data.ndim == 2:
+        ok = (by < data.shape[0]) & (bx < data.shape[1])
+        data[by[ok], bx[ok]] = np.nan
+    tin, tout = f"{work}/{stem}-in.fits", f"{work}/{stem}-proj.fits"
+    tarea = tout[:-len('.fits')] + '_area.fits'
+    fits.PrimaryHDU(data=data, header=hdr).writeto(tin, overwrite=True, output_verify='silentfix')
+    rc, out, err = mproject(['-z', '1', tin, tout, skel_hdr])
+    try:
+        if rc or not os.path.exists(tout):
+            with open(f"{work}/{stem}-proj.log", 'w') as lf:
+                lf.write(f"mProjectPX -z 1 {tin} {tout} {skel_hdr}\n{out}{err}")
+            raise RuntimeError(f"projection failed for {stem}, see {stem}-proj.log")
+        sub, sh = fits.getdata(tout, header=True)
+        sub = sub.astype(np.float32)
+        if os.path.exists(tarea):
+            sub[~(fits.getdata(tarea) > 0)] = np.nan
+        # mProjectPP writes only the template's part the frame covers (CRPIX shifted); mAdd
+        # placed it on the full grid, here the offset of the reference pixels does
+        tpl = fits.Header.fromtextfile(skel_hdr)
+        img = np.full((int(tpl['NAXIS2']), int(tpl['NAXIS1'])), np.nan, dtype=np.float32)
+        x0 = int(round(float(tpl['CRPIX1']) - float(sh['CRPIX1'])))
+        y0 = int(round(float(tpl['CRPIX2']) - float(sh['CRPIX2'])))
+        ys, xs = slice(max(y0, 0), min(y0 + sub.shape[0], img.shape[0])), slice(max(x0, 0), min(x0 + sub.shape[1], img.shape[1]))
+        img[ys, xs] = sub[ys.start - y0:ys.stop - y0, xs.start - x0:xs.stop - x0]
+        return img
+    finally:
+        for x in (tin, tout, tarea):
+            if os.path.exists(x) and not keep:
+                os.remove(x)
 
 
 def write_partials(work, names, members, frames, skel):
