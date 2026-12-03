@@ -447,6 +447,8 @@ def _demoted(c, wide):
         return 'known'
     if 'defect' in c:
         return 'defect'
+    if c.get('knownvar'):
+        return 'known variable star (VSX %s), within its catalogued range' % c.get('vsx', '')
     if c.get('empty'):
         return 'no light curve'
     if c['kind'] == 'flare' and not ((c.get('red') or (c.get('colr') or 0) > 0) and (c.get('z_decay') or 0) >= FLARE_ZDECAY):
@@ -624,6 +626,11 @@ def build(obs):
                               trend=_f(r['TREND']), trend_err=_f(r['TREND_ERR']), excess_max=_f(r['EXCESS_MAX']),
                               colx=_f(r['COLX']), colr=_f(r['COLR']), pm=_f(r['PM']),
                               excess_extrap={'0': [_f(r['FLARE_NOW'], 2), None], '30': [_f(r['FLARE_NEXT'], 2), None]}))
+            vsx = str(r['VSX']) if 'VSX' in ft.colnames and not np.ma.is_masked(r['VSX']) else ''
+            if vsx.strip() and vsx != '--':
+                cands[-1]['vsx'] = vsx.strip()
+            if 'KNOWNVAR' in ft.colnames and bool(r['KNOWNVAR']):
+                cands[-1]['knownvar'] = True   # a periodic variable within its range: shown, never the counterpart
     # order: near the trigger first (within NEAR_BOX error-box radii or NEAR_ARCMIN), then the clear
     # classes (a decaying flare, an ordered afterglow), then the score; a flare far out in the
     # field is not what the trigger was about
@@ -722,7 +729,7 @@ def build(obs):
     try:
         sj = json.load(open(os.path.join(last, 'step.json')))
         fr = [p for p in (os.path.join(obs, 'frames', n + '.fits') for n in sj.get('frames', [])) if os.path.exists(p)]
-        items = [(f"{i + 1} {c['cls']}{' known' if 'known' in c else ''}{' DEFECT' if 'defect' in c else ''} "
+        items = [(f"{i + 1} {c['cls']}{' known' if 'known' in c else ''}{' VAR' if c.get('knownvar') else ''}{' DEFECT' if 'defect' in c else ''} "
                   f"{_mag(c):.1f}", c['ra'], c['dec'])
                  for i, c in enumerate(rec['candidates'])]
         if rec['trigger']:
@@ -1038,6 +1045,8 @@ def page(rec):
         kn = c.get('known')
         cls = e(c['cls']) + (f"<br><span class=mut>known: {e(kn['src'])} {kn['mag']}, {kn['dist_arcsec']}\"</span>"
                              if kn else '')
+        if c.get('vsx') and not c.get('knownvar'):
+            cls += f"<br><span class=mut>VSX: {e(c['vsx'])}</span>"
         if c.get('defect'):
             cls += f"<br><span class=mut>stays on the chip (z {c['defect']['chip_z']}): a pixel defect</span>"
         if c.get('cls_search'):
