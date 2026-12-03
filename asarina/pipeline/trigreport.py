@@ -441,12 +441,22 @@ def _across(cands, sibs, t0, flt):
                                    else 'steady' if verdict == {'steady'} else 'mixed')
 
 
+EARLY_MATCH = 5.0     # [arcsec] the same candidate in two steps
+CATALOG_DECAY = 5.0   # [sigma] as pyrt transients: a decay this significant is light whatever the catalogue says
+
+
 def _demoted(c, wide):
     """Why the candidate cannot set the status (None: it can)."""
     if 'known' in c:
         return 'known'
     if 'defect' in c:
         return 'defect'
+    if c.get('endlow'):
+        return 'goes below its quiescent level: a variable or eclipsing star, not a flare'
+    if c.get('deepbias'):
+        return 'the deep image does not show the brightening: a faint-end bias'
+    if c.get('catfault') and (c.get('z_decay') or 0) < CATALOG_DECAY:
+        return 'catalogue magnitude inconsistent with its colours, no significant decay'
     if c.get('knownvar'):
         return 'known variable star (VSX %s), within its catalogued range' % c.get('vsx', '')
     if c.get('empty'):
@@ -557,6 +567,54 @@ def plot_cutouts(items, deep, frames, path, t0=None, size=CUT, nframes=CUT_FRAME
     return True
 
 
+def _step_cands(sdir, t0):
+    """The afterglow and flare candidates of one step directory."""
+    from astropy.table import Table
+    cands = []
+    agf = os.path.join(sdir, 'afterglow.ecsv')
+    if os.path.exists(agf):
+        # all of them: the cut comes after the ordering below (near the trigger first), a candidate
+        # next to the trigger may rank low by its score (230818A at SBT: 11th behind catalogue gaps)
+        for r in Table.read(agf, format='ascii.ecsv'):
+            t_last_s = _f((r['T_LAST'] - t0) * 86400, 1)
+            cands.append(dict(kind='afterglow', cls=str(r['CLASS']), ra=_f(r['RA'], 6), dec=_f(r['DEC'], 6),
+                              n=int(r['N']), chi2=_f(r['CHI2']), curv_z=_f(r['CURV_Z'], 2), rate_err=_f(r['RATE_ERR']),
+                              t_last_s=t_last_s, span_min=_f(r['SPAN'], 2), frac=_f(r['FRAC'], 2),
+                              n_cloudy=int(r['N_CLOUDY']) if 'N_CLOUDY' in r.colnames else None,
+                              fit=_fit(r, t0), extrap_list=_extrap_list(r, t_last_s),
+                              mag_mean=_f(r['MAG_MEAN']), mag_last=_f(r['MAG_LAST']), z_var=_f(r['Z_VAR'], 1),
+                              cont=_f(r['CONT'], 2), alpha=_f(r['ALPHA']), alpha_err=_f(r['ALPHA_ERR']),
+                              alpha_recent=_f(r['ALPHA_RECENT']), alpha_recent_err=_f(r['ALPHA_RECENT_ERR']),
+                              rate=_f(r['RATE']), margin=_f(r['MARGIN'], 2),
+                              dist_arcmin=_f(r['DIST'], 2), dist_box=_f(r['DIST_BOX'], 2), score=_f(r['S'], 1),
+                              extrap={str(k): [_f(r['MAG_%d' % k], 2), _f(r['MAG_%d_ERR' % k], 2)] for k in (5, 15, 60)}))
+    flf = os.path.join(sdir, 'flares.ecsv')
+    if os.path.exists(flf):
+        ft = Table.read(flf, format='ascii.ecsv')
+        cls = np.array([str(c) for c in (ft['CLASS'].filled('') if hasattr(ft['CLASS'], 'filled') else ft['CLASS'])])
+        for r, c in zip(ft, cls):
+            if c not in ('FLARE', 'FLARE?'):
+                continue
+            cands.append(dict(kind='flare', cls=c, ra=_f(r['ALPHA_J2000'], 6), dec=_f(r['DELTA_J2000'], 6),
+                              mag_mean=_f(r['MAG_CALIB']), catmag=_f(r['CATMAG']), excess=_f(r['EXCESS']),
+                              excess_err=_f(r['EXCESS_ERR']), excess_last=_f(r['EXCESS_LAST']),
+                              z_decay=_f(r['Z_DECAY'], 1), tau_min=_f(r['TAU'], 0), red=bool(r['RED']),
+                              dwarf=bool(r['DWARF']), dist_arcmin=_f(r['DIST'], 2), dist_box=_f(r['DIST_BOX'], 2),
+                              score=_f(r['S'] + r['PRIOR'], 1),
+                              trend=_f(r['TREND']), trend_err=_f(r['TREND_ERR']), excess_max=_f(r['EXCESS_MAX']),
+                              colx=_f(r['COLX']), colr=_f(r['COLR']), pm=_f(r['PM']),
+                              excess_extrap={'0': [_f(r['FLARE_NOW'], 2), None], '30': [_f(r['FLARE_NEXT'], 2), None]}))
+            vsx = str(r['VSX']) if 'VSX' in ft.colnames and not np.ma.is_masked(r['VSX']) else ''
+            if vsx.strip() and vsx != '--':
+                cands[-1]['vsx'] = vsx.strip()
+            if 'KNOWNVAR' in ft.colnames and bool(r['KNOWNVAR']):
+                cands[-1]['knownvar'] = True   # a periodic variable within its range: shown, never the counterpart
+            for key, col in (('endlow', 'ENDLOW'), ('deepbias', 'DEEPBIAS'), ('catfault', 'CATFAULT')):
+                if col in ft.colnames and not np.ma.is_masked(r[col]) and bool(r[col]):
+                    cands[-1][key] = True
+    return cands
+
+
 def build(obs):
     from astropy.table import Table
     warnings.simplefilter('ignore')
@@ -592,45 +650,26 @@ def build(obs):
                               **_conditions(bt)))
     bins_last = bins_steps[-1][1]
 
+    # every step's candidates: the last step's, and from the earlier ones what the later ones lost --
+    # an afterglow seen only in the first series and too faint after them, a flare over by the
+    # last step (LP 296-57, ORM 106171: a FLARE in steps 0-4, gone in 5-6)
+    sdirs = dict(zip([k for k, _ in bins_steps], steps))
+    bins_of = dict(bins_steps)
+    laststep = bins_steps[-1][0]
+    ape0 = np.nanmedian([t.meta.get('APERTURE', np.nan) * t.meta.get('PIXEL', np.nan) for t in bins_steps[-1][1]])
+    rmatch = max(EARLY_MATCH, float(ape0)) if np.isfinite(ape0) else EARLY_MATCH   # LL: 19" images
     cands = []
-    agf = os.path.join(last, 'afterglow.ecsv')
-    if os.path.exists(agf):
-        # all of them: the cut comes after the ordering below (near the trigger first), a candidate
-        # next to the trigger may rank low by its score (230818A at SBT: 11th behind catalogue gaps)
-        for r in Table.read(agf, format='ascii.ecsv'):
-            t_last_s = _f((r['T_LAST'] - t0) * 86400, 1)
-            cands.append(dict(kind='afterglow', cls=str(r['CLASS']), ra=_f(r['RA'], 6), dec=_f(r['DEC'], 6),
-                              n=int(r['N']), chi2=_f(r['CHI2']), curv_z=_f(r['CURV_Z'], 2), rate_err=_f(r['RATE_ERR']),
-                              t_last_s=t_last_s, span_min=_f(r['SPAN'], 2), frac=_f(r['FRAC'], 2),
-                              n_cloudy=int(r['N_CLOUDY']) if 'N_CLOUDY' in r.colnames else None,
-                              fit=_fit(r, t0), extrap_list=_extrap_list(r, t_last_s),
-                              mag_mean=_f(r['MAG_MEAN']), mag_last=_f(r['MAG_LAST']), z_var=_f(r['Z_VAR'], 1),
-                              cont=_f(r['CONT'], 2), alpha=_f(r['ALPHA']), alpha_err=_f(r['ALPHA_ERR']),
-                              alpha_recent=_f(r['ALPHA_RECENT']), alpha_recent_err=_f(r['ALPHA_RECENT_ERR']),
-                              rate=_f(r['RATE']), margin=_f(r['MARGIN'], 2),
-                              dist_arcmin=_f(r['DIST'], 2), dist_box=_f(r['DIST_BOX'], 2), score=_f(r['S'], 1),
-                              extrap={str(k): [_f(r['MAG_%d' % k], 2), _f(r['MAG_%d_ERR' % k], 2)] for k in (5, 15, 60)}))
-    flf = os.path.join(last, 'flares.ecsv')
-    if os.path.exists(flf):
-        ft = Table.read(flf, format='ascii.ecsv')
-        cls = np.array([str(c) for c in (ft['CLASS'].filled('') if hasattr(ft['CLASS'], 'filled') else ft['CLASS'])])
-        for r, c in zip(ft, cls):
-            if c not in ('FLARE', 'FLARE?'):
+    for k, _ in reversed(bins_steps):
+        for c in _step_cands(sdirs[k], t0):
+            twin = next((o for o in cands if o['kind'] == c['kind'] and
+                         np.hypot((o['ra'] - c['ra']) * np.cos(np.radians(c['dec'])), o['dec'] - c['dec']) * 3600 <= rmatch), None)
+            if twin is not None:
+                twin['steps'].append(k)
                 continue
-            cands.append(dict(kind='flare', cls=c, ra=_f(r['ALPHA_J2000'], 6), dec=_f(r['DELTA_J2000'], 6),
-                              mag_mean=_f(r['MAG_CALIB']), catmag=_f(r['CATMAG']), excess=_f(r['EXCESS']),
-                              excess_err=_f(r['EXCESS_ERR']), excess_last=_f(r['EXCESS_LAST']),
-                              z_decay=_f(r['Z_DECAY'], 1), tau_min=_f(r['TAU'], 0), red=bool(r['RED']),
-                              dwarf=bool(r['DWARF']), dist_arcmin=_f(r['DIST'], 2), dist_box=_f(r['DIST_BOX'], 2),
-                              score=_f(r['S'] + r['PRIOR'], 1),
-                              trend=_f(r['TREND']), trend_err=_f(r['TREND_ERR']), excess_max=_f(r['EXCESS_MAX']),
-                              colx=_f(r['COLX']), colr=_f(r['COLR']), pm=_f(r['PM']),
-                              excess_extrap={'0': [_f(r['FLARE_NOW'], 2), None], '30': [_f(r['FLARE_NEXT'], 2), None]}))
-            vsx = str(r['VSX']) if 'VSX' in ft.colnames and not np.ma.is_masked(r['VSX']) else ''
-            if vsx.strip() and vsx != '--':
-                cands[-1]['vsx'] = vsx.strip()
-            if 'KNOWNVAR' in ft.colnames and bool(r['KNOWNVAR']):
-                cands[-1]['knownvar'] = True   # a periodic variable within its range: shown, never the counterpart
+            c['step'], c['steps'] = k, [k]
+            if k != laststep:
+                c['early'] = True
+            cands.append(c)
     # order: near the trigger first (within NEAR_BOX error-box radii or NEAR_ARCMIN), then the clear
     # classes (a decaying flare, an ordered afterglow), then the score; a flare far out in the
     # field is not what the trigger was about
@@ -639,9 +678,12 @@ def build(obs):
         db, da = c.get('dist_box'), c.get('dist_arcmin')
         return (db is None and da is None) or (db is not None and db <= NEAR_BOX) or (da is not None and da <= NEAR_ARCMIN)
     wide = trig is not None and trig['errorbox'] * 60 > WIDE_BOX_ARCMIN
-    frames = _frames(last)
+    frames_of = {}
     for c in cands:
-        c['points'] = _points(bins_last, c['ra'], c['dec'], t0, frames)
+        k = c['step']
+        if k not in frames_of:
+            frames_of[k] = _frames(sdirs[k])
+        c['points'] = _points(bins_of[k], c['ra'], c['dec'], t0, frames_of[k])
         if not any(p.get('mag') is not None for p in c['points']):
             c['empty'] = True      # the bins never matched it (ORM 50853: a 'likely' FLARE with no point)
         elif c['kind'] == 'afterglow' and c['cls'] in ('FADING', 'RISING', 'TURNING', 'ERRATIC') and _spike(c['points']):
@@ -655,11 +697,12 @@ def build(obs):
         if why:
             c['demoted'] = why
     cands.sort(key=lambda c: ('demoted' in c, not near(c), c['cls'] not in clear and c.get('across_verdict') != 'fading',
-                              -(c['score'] or 0)))
+                              bool(c.get('early')), -(c['score'] or 0)))
     cands = cands[:N_CAND]
     for c in cands:
         c['id'] = _key(c)     # rounded position: the same for the same source in every step and telescope
-        c['lightcurve'] = _lightcurve(bins_last, c['ra'], c['dec'], t0)
+        c['lightcurve'] = _lightcurve(bins_of[c['step']], c['ra'], c['dec'], t0)
+        c['steps'] = sorted(c['steps'])
         # every step's light curve: an early step often shows what the last one has averaged
         # away (or a hot pixel's early points, where the last one shows a steady star)
         c['lightcurve_steps'] = [[k, _lightcurve(bt, c['ra'], c['dec'], t0)] for k, bt in bins_steps]
@@ -1045,6 +1088,8 @@ def page(rec):
         kn = c.get('known')
         cls = e(c['cls']) + (f"<br><span class=mut>known: {e(kn['src'])} {kn['mag']}, {kn['dist_arcsec']}\"</span>"
                              if kn else '')
+        if c.get('early'):
+            cls += f"<br><span class=mut>in step{'s' if len(c['steps']) > 1 else ''} {e(', '.join(map(str, c['steps'])))} only, not in the last</span>"
         if c.get('vsx') and not c.get('knownvar'):
             cls += f"<br><span class=mut>VSX: {e(c['vsx'])}</span>"
         if c.get('defect'):
