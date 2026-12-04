@@ -17,6 +17,10 @@ Frames of different exposures (FRAM: a 20 s fast block, then 60 s) share one lig
 in bins of equal summed exposure (framestep.exposure_bins): a step runs on the longest
 prefix of the frames that splits into 12 such bins exactly, using as much of a leading block
 of other exposures as fits (frame_starts).
+The end of an observation (FRAM LL: fram-pc sees the next frame's OBSID change and says so,
+`kinseries --end OBSID`) is a job of its own: once nothing else is due, a final step runs on
+the frames the ladder left over - all since the last step's start, in POINTS bins (fewer, down
+to 4, for a short observation), so that the deepest data are not lost between rungs.
 Kinetic series: with n series in, it runs the newest "trivial" step k <= n not done yet
 (k = 1, 2, 3, 4, 6, 12, see kinstep.py).  Frames: with n frames in, step k = n // 12
 (12 bins of k frames).  A step that has gone stale while an earlier one was running is
@@ -39,6 +43,8 @@ Layout of <dir> (config key kinseries_dir, e.g. /home/mates/kinseries):
 
 Usage:
   asarina-kinseries --dir /home/mates/kinseries          # as imgproc starts it
+  asarina-kinseries --dir /home/mates/kinseries --end 214895 [--end-ctime 1795494570]
+                                                         # observation 214895 is over
   asarina-kinseries --dir /home/mates/kinseries --once   # one pass, then exit (testing)
 """
 
@@ -118,6 +124,23 @@ def queue_job(root, hdr, raw_path, ecsv_path, calibrated=None, frames=False, max
     return path
 
 
+def queue_end(root, obsid, ctime=None):
+    """The observation OBSID is over (no more frames): an end job, the runner started.  Queue
+    it after the observation's last frame has been queued (or failed): the final step takes
+    what is there."""
+    root = os.path.abspath(root)
+    spool = os.path.join(root, 'spool')
+    os.makedirs(spool, exist_ok=True)
+    job = {'kind': 'end', 'obsid': int(obsid), 'ctime': float(ctime) if ctime else None, 'queued': time.time()}
+    tmp = os.path.join(spool, f".end-{int(obsid)}.tmp")
+    with open(tmp, 'w') as f:
+        json.dump(job, f)
+    path = os.path.join(spool, f"end-{int(obsid)}.json")
+    os.replace(tmp, path)
+    start_runner(root)
+    return path
+
+
 def start_runner(root):
     """Start a runner detached from the caller (own session: imgproc's timeout or exit
     does not take it down).  It exits at once if another one holds the lock."""
@@ -155,6 +178,17 @@ def ingest(root):
         if job is None:
             log.warning(f"unreadable job {path}, dropped")
             os.rename(path, path + '.bad')
+            continue
+        if job.get('kind') == 'end':
+            hits = glob.glob(os.path.join(root, 'obs', f"*-{job['obsid']}-*"))
+            for obs in hits:
+                _save(os.path.join(obs, 'ended.json'), job)
+                log.info(f"{os.path.basename(obs)}: observation over"
+                         + (f" (last frame ended {time.strftime('%H:%M:%S', time.gmtime(job['ctime']))} UT)" if job.get('ctime') else ''))
+            if not hits:
+                log.info(f"observation {job['obsid']} over, but none of its frames came in")
+            os.remove(path)
+            n += 1
             continue
         key = f"{job['obsid']}-{job['filter']}"
         hits = glob.glob(os.path.join(root, 'obs', f"*-{key}"))
@@ -242,6 +276,32 @@ def due_frame_step(series, state):
         if not done and len(exps) > s0 and exps[s0] >= EARLY_EXPTIME and len(series) >= s0 + EARLY_FRAMES \
                 and exposure_bins(exps[s0:s0 + EARLY_FRAMES], EARLY_FRAMES) is not None:
             return 0, s0, s0 + EARLY_FRAMES, EARLY_FRAMES
+    return None
+
+
+def final_frame_step(series, state):
+    """Frames, the observation over: (step number, first frame, end frame, points) of the final
+    step, or None when the last step took every frame.  It ends at the last frame and starts as
+    early as frame_starts allows such that the frames split into POINTS bins of equal summed
+    exposure, longer than the last step's (93 frames, the last step from frame 4: frames 9-93,
+    12 bins of 7); with no such split, fewer bins, down to 4 (a short observation)."""
+    from asarina.pipeline.framestep import exposure_bins
+    done = state.get('done', []) + state.get('failed', [])
+    last_n = state.get('last_n', 0)
+    n = len(series)
+    if n <= last_n:
+        return None
+    exps = [j.get('exptime', 0.0) for j in series]
+    starts = frame_starts(exps, state)
+    prev = sum(exps[starts[0]:last_n]) / POINTS if last_n else 0.0
+    for p in range(POINTS, 3, -1):
+        # the earliest start: the most frames; past frame_starts' too (from the leading block on,
+        # any frame may start it: the oldest few go so that the rest split evenly)
+        for s0 in range(starts[0], n):
+            if n - s0 < p:
+                break
+            if sum(exps[s0:n]) / p > prev * 1.01 and exposure_bins(exps[s0:n], p) is not None:
+                return max(done, default=-1) + 1, s0, n, p
     return None
 
 
@@ -380,7 +440,15 @@ def serve(root, args):
     did = ingest(root) > 0
     now = time.time()
     for obs in sorted(glob.glob(os.path.join(root, 'obs', '*'))):
-        if now - os.path.getmtime(os.path.join(obs, 'series')) > OBS_ACTIVE:
+        idle = now - os.path.getmtime(os.path.join(obs, 'series')) > OBS_ACTIVE
+        if idle and os.path.isdir(os.path.join(obs, 'frames')) and 'final' not in _load(os.path.join(obs, 'state.json'), {}):
+            # its final step before the frames go; with no end come (the telescope stopped
+            # after it: the next frame, which would have said so, comes the next night) over all the same
+            if not os.path.exists(os.path.join(obs, 'ended.json')):
+                _save(os.path.join(obs, 'ended.json'), {'kind': 'end', 'idle': True, 'queued': now})
+                log.info(f"{os.path.basename(obs)}: no frame for {OBS_ACTIVE / 3600:g} h, taken as over")
+            idle = False
+        if idle:
             # over: the copies of the calibrated frames go (4 MB each, ~150 per trigger)
             for f in glob.glob(os.path.join(obs, 'step[0-9][0-9]', 'deep.fits')) + \
                     glob.glob(os.path.join(obs, 'step[0-9][0-9]', 'part[0-9]*.fits')):
@@ -397,8 +465,18 @@ def serve(root, args):
             _save(spath, state)
         series = sorted((_load(p, None) for p in glob.glob(os.path.join(obs, 'series', '*.json'))),
                         key=lambda j: j['ctime'])
+        final = False
         if series and series[0].get('kind') == 'frame':
             due = due_frame_step(series, state)
+            if due is None and 'final' not in state and os.path.exists(os.path.join(obs, 'ended.json')):
+                due = final_frame_step(series, state)
+                if due is None:
+                    state['final'] = None          # the last step had every frame
+                    _save(spath, state)
+                    log.info(f"{os.path.basename(obs)}: over, the last step had every frame")
+                    continue
+                final = True
+                log.info(f"{os.path.basename(obs)}: over, final step on frames {due[1] + 1}-{due[2]} of {len(series)}")
             if due is None:
                 continue
             k, first, nframes, points = due
@@ -413,6 +491,8 @@ def serve(root, args):
             continue  # RTS2 still archiving the raw frame
         ok = run_step(obs, series, k, args, state, spath, nframes=nframes, points=points, first=first)
         state.setdefault('done' if ok else 'failed', []).append(k)
+        if final:
+            state['final'] = k
         if nframes:
             state['first'] = first
             state['last_n'] = nframes
@@ -458,8 +538,13 @@ def main():
     ap.add_argument('--timeout', type=float, default=900, help='kinstep timeout [s] (default 900)')
     ap.add_argument('--kinstep-args', default='', help="extra kinstep arguments (one string, e.g. '--dark D --flat F')")
     ap.add_argument('--once', action='store_true', help='one pass, then exit')
+    ap.add_argument('--end', type=int, metavar='OBSID', help='observation OBSID is over: queue its end, start the runner, exit')
+    ap.add_argument('--end-ctime', type=float, help='with --end: when its last frame ended [unix s]')
     ap.add_argument('-v', '--verbose', action='store_true')
     args = ap.parse_args()
+    if args.end is not None:
+        print(queue_end(args.dir, args.end, args.end_ctime))
+        return 0
 
     root = os.path.abspath(args.dir)
     os.makedirs(os.path.join(root, 'spool'), exist_ok=True)
