@@ -1042,7 +1042,7 @@ def gcn_text(rec):
         # a wide box: what is brighter than the catalogue but steady gets a mention, not a claim
         for c in [c for c in rec['candidates'] if rec.get('wide') and c['kind'] == 'flare' and (c['excess'] or 0) >= 0.2
                   and (c['excess'] or 0) >= 5 * (c['excess_err'] or np.inf)][:2]:
-            lines.append(f"The catalogued star at {_deg2hms(c['ra'], c['dec'])} (r = {c['catmag']:.2f}) is "
+            lines.append(f"The catalogued star at {_deg2hms(c['ra'], c['dec'])} ({band} = {c['catmag']:.2f}) is "
                          f"{c['excess']:.2f} mag brighter than its catalogue magnitude but constant during our "
                          f"observation; we do not consider it related.")
     elif best['kind'] == 'afterglow':
@@ -1059,7 +1059,7 @@ def gcn_text(rec):
                      else "Its nature is to be confirmed.")
     else:
         lines.append(f"A catalogued star at {_deg2hms(best['ra'], best['dec'])} "
-                     f"(r = {best['catmag']:.2f}"
+                     f"({band} = {best['catmag']:.2f}"
                      + (", red" if best.get('red') else "") + (", a dwarf by its proper motion" if best.get('dwarf') else "")
                      + f") is {best['excess']:.2f} mag brighter than quiescence"
                      + (f" and fading (decay at {best['z_decay']:.1f} sigma)" if (best.get('z_decay') or 0) >= 2 else "")
