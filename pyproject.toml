@@ -40,6 +40,7 @@ asarina-observe-zpfit         = "asarina.observe.zpfit:main"
 asarina-observe-apecalfit     = "asarina.observe.apecalfit:main"
 asarina-observe-stat-ingest   = "asarina.observe.stat:main"
 asarina-observe-nightplot     = "asarina.observe.nightplot:main"
+asarina-expcalc               = "asarina.observe.expcalc:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

@@ -7,9 +7,17 @@ Two modes:
 2. 1s normalized: --magzero <val> --sky <val> (uses pre-calculated 1s values)
 
 Usage examples:
-python exposure_calculator.py 18.5 --refimg reference.ecsv --snr 10
-python exposure_calculator.py 18.5 --refimg reference.ecsv 2.0 --snr 10  # override FWHM
-python exposure_calculator.py 18.5 2.1 --magzero 30.2 --sky 5.5 --snr 10
+asarina-expcalc 18.5 --refimg reference.ecsv --snr 10        # camera from its CCD_NAME
+asarina-expcalc 18.5 --refimg reference.ecsv 2.0 --snr 10    # override FWHM
+asarina-expcalc 18.5 --refimg reference.ecsv --gain 1.9 --rnoise-adu 4.5 --snr 10
+asarina-expcalc 18.5 2.1 --camera C0 --magzero 30.2 --sky 5.5 --snr 10
+
+Gain and read noise are per camera: --gain/--rnoise/--rnoise-adu, else the
+camera's section of the asarina config (gain, readnoise or readnoise_adu, ape),
+else GAIN/RDNOISE of the reference header.  The background noise of the
+reference is split into read noise and the rest, which scales with exposure
+time (sky + dark current shot noise); master dark and flat noise are neglected
+(fine for masters of many frames).
 
 Fitted parameter: ape = 6.146 ± 0.002
 RMS residual: 0.047 in log(magerror) (~5% accuracy)
@@ -21,10 +29,16 @@ import argparse
 from astropy.table import Table
 
 # Fitted parameters
+# Defaults: the D50 Andor iXon (camera C0); other cameras need their own, see camera_noise()
 APE = 6.146      # Fitted transition parameter
 GAIN = 0.81      # CCD gain  
 ZERO = 10        # Zero offset
 RN = 8.0         # Effective readout noise (electrons)
+# The empirical constants of log_magerror (ZERO, the -2) were fitted on D50 frames
+# at this gain: the star enters in electrons relative to it, mag - 2.5 log10(gain/GAIN_FIT).
+# Without this the model is right only at 0.81 (at gain 2 it doubled the background-limited
+# error, which in ADU does not depend on the gain, and raised the photon-limited one).
+GAIN_FIT = 0.81
 
 def sbl(A, B, N, x):
     """Smooth transition function between photon and background noise regimes."""
@@ -35,7 +49,8 @@ def break_magnitude(bgsigma, fwhm):
     return -2.5*np.log10(APE * np.pi/4 * fwhm*fwhm * (bgsigma*GAIN)**2) + ZERO
 
 def log_magerror(magnitude, bgsigma, fwhm):
-    """Predict log10(magnitude error) for given magnitude, background, and seeing."""
+    """Predict log10(magnitude error) for given magnitude, background, and seeing (at GAIN)."""
+    magnitude = magnitude - 2.5*np.log10(GAIN/GAIN_FIT)
     break_mag = break_magnitude(bgsigma, fwhm)
     return sbl(0.2, 0.4, 2.5, magnitude - break_mag) + 0.2*break_mag - 2
 
@@ -48,37 +63,52 @@ def bgsigma_from_sky_brightness(sky_brightness, exptime):
     return np.sqrt((sky_brightness * exptime + RN**2) / GAIN**2)
 
 def read_reference_image(refimg_path):
-    """Extract reference conditions from ecsv file header."""
+    """Header of a reference ECSV catalogue: the conditions and the camera.
+
+    Returns a dict with EXPTIME, BGSIGMA, MAGZERO, FWHM (all required) and
+    CCD_NAME, GAIN, RDNOISE (None when absent).
+    """
     try:
-        table = Table.read(refimg_path, format='ascii.ecsv')
-        header = table.meta
-        
-        # Extract required header keywords
-        exptime_ref = header.get('EXPTIME', None)
-        bgsigma_ref = header.get('BGSIGMA', None) 
-        magzero_ref = header.get('MAGZERO', None) # - 10
-        fwhm_ref = header.get('FWHM', None)
-        
-        # Check for missing values
-        missing = []
-        if exptime_ref is None: missing.append('EXPTIME')
-        if bgsigma_ref is None: missing.append('BGSIGMA')
-        if magzero_ref is None: missing.append('MAGZERO')
-        if fwhm_ref is None: missing.append('FWHM')
-        
-        if missing:
-            raise ValueError(f"Missing required header keywords: {', '.join(missing)}")
-        
-        # Convert to 1s normalized values
-        sky_1s = sky_brightness_from_bgsigma(bgsigma_ref, exptime_ref)
-        magzero_1s = magzero_ref - 2.5*np.log10(exptime_ref)
-        
-        return magzero_1s, sky_1s, fwhm_ref, exptime_ref, bgsigma_ref, magzero_ref
-        
+        header = Table.read(refimg_path, format='ascii.ecsv').meta
     except UnicodeDecodeError:
         raise ValueError(f"{refimg_path} appears to be a binary FITS image; --refimg expects an ECSV catalogue file (e.g. *-dft.ecsv)")
     except Exception as e:
         raise ValueError(f"Error reading reference catalogue {refimg_path}: {e}")
+
+    ref = {k: header.get(k) for k in ('EXPTIME', 'BGSIGMA', 'MAGZERO', 'FWHM', 'CCD_NAME', 'GAIN', 'RDNOISE')}
+    missing = [k for k in ('EXPTIME', 'BGSIGMA', 'MAGZERO', 'FWHM') if ref[k] is None]
+    if missing:
+        raise ValueError(f"{refimg_path}: missing required header keywords: {', '.join(missing)}")
+    if ref['CCD_NAME'] is not None:
+        ref['CCD_NAME'] = str(ref['CCD_NAME']).strip()
+    return ref
+
+
+def camera_noise(config, header=None):
+    """(gain [e-/ADU], read noise [e-], {key: source}) from a camera's config and a frame header.
+
+    The config wins over the header: rts2-camd does not record the real values yet
+    (SBT frames carry GAIN = 1.6 whatever it is).  The read noise may be configured
+    in electrons (readnoise) or in ADU (readnoise_adu, as asarina measures it from
+    darks; electrons = gain x ADU).  None where nothing gives the value.
+    """
+    header = header or {}
+    src = {}
+    gain = config.get('gain')
+    src['gain'] = 'config'
+    if gain is None and header.get('GAIN') is not None:
+        gain, src['gain'] = float(header['GAIN']), 'header GAIN'
+    if gain is None:
+        src['gain'] = None
+    rn = config.get('readnoise')
+    src['readnoise'] = 'config readnoise'
+    if rn is None and config.get('readnoise_adu') is not None and gain is not None:
+        rn, src['readnoise'] = gain * config['readnoise_adu'], 'config readnoise_adu x gain'
+    if rn is None and header.get('RDNOISE') is not None:
+        rn, src['readnoise'] = float(header['RDNOISE']), 'header RDNOISE'
+    if rn is None:
+        src['readnoise'] = None
+    return gain, rn, src
 
 def calculate_exptime(target_magnitude, target_magerror, fwhm, magzero_1s, sky_1s):
     """
@@ -146,22 +176,37 @@ def magerror_to_snr(magerror):
     return 1.0 / (magerror * np.log(10) / 2.5)
 
 def main():
-    parser = argparse.ArgumentParser(description='Calculate exposure time for target photometry')
+    from asarina.config import load_config
+
+    parser = argparse.ArgumentParser(
+        description='Calculate exposure time for target photometry',
+        epilog='Gain, read noise and APE: the command line, else the [CAMERA] section of '
+               '/etc/asarina/config (~/.config/asarina/config), else the reference header. '
+               'CAMERA: --camera, else CCD_NAME of --refimg.')
     parser.add_argument('magnitude', type=float, help='Target object magnitude (catalog/measured)')
     parser.add_argument('fwhm', type=float, nargs='?', help='Seeing FWHM (pixels), optional with --refimg')
-    
+
     # Input mode selection
     parser.add_argument('--refimg', type=str, help='Reference ECSV catalogue file (e.g. *-dft.ecsv), NOT a FITS image')
     parser.add_argument('--magzero', type=float, help='Magnitude zeropoint for 1s exposure')
     parser.add_argument('--sky', type=float, help='Sky brightness (photons/s/pixel)')
-    
+
+    # Camera
+    parser.add_argument('--camera', help='config section to take gain/readnoise/ape from (default: CCD_NAME of --refimg)')
+    parser.add_argument('--config', help='read only this config file')
+    parser.add_argument('--gain', type=float, help='gain [e-/ADU]')
+    rn_group = parser.add_mutually_exclusive_group()
+    rn_group.add_argument('--rnoise', type=float, help='read noise [e-]')
+    rn_group.add_argument('--rnoise-adu', type=float, help='read noise [ADU]')
+    parser.add_argument('--ape', type=float, help=f'aperture growth parameter (default {APE}, fitted on D50)')
+
     # Target specification
     target_group = parser.add_mutually_exclusive_group(required=True)
     target_group.add_argument('--magerror', type=float, help='Target magnitude error')
     target_group.add_argument('--snr', type=float, help='Target SNR')
-    
+
     args = parser.parse_args()
-    
+
     # Validate input combinations
     if args.refimg and (args.magzero is not None or args.sky is not None):
         parser.error("Cannot use --refimg with --magzero or --sky")
@@ -169,14 +214,54 @@ def main():
         parser.error("Must provide either --refimg OR both --magzero and --sky")
     if not args.refimg and args.fwhm is None:
         parser.error("FWHM is required when using --magzero and --sky")
-    
+
+    ref = read_reference_image(args.refimg) if args.refimg else {}
+    camera = args.camera or ref.get('CCD_NAME')
+    config = load_config(config_file=args.config, camera=camera) if camera else {}
+    # the command line over the config
+    for key, val in (('gain', args.gain), ('readnoise', args.rnoise),
+                     ('readnoise_adu', args.rnoise_adu), ('ape', args.ape)):
+        if val is not None:
+            config[key] = val
+    if args.rnoise_adu is not None:
+        config['readnoise'] = None
+    gain, rn, src = camera_noise(config, ref)
+    if gain is None:
+        parser.error(f"no gain for camera {camera}: give --gain, or gain in its config section")
+    if rn is None:
+        parser.error(f"no read noise for camera {camera}: give --rnoise/--rnoise-adu, "
+                     f"or readnoise/readnoise_adu in its config section")
+    if args.gain is not None:
+        src['gain'] = 'command line'
+    if args.rnoise is not None:
+        src['readnoise'] = 'command line'
+    elif args.rnoise_adu is not None:
+        src['readnoise'] = 'command line ADU x gain'
+    ape = config.get('ape')
+    ape_src = 'command line' if args.ape is not None else 'config'
+    if ape is None:
+        ape, ape_src = APE, 'built-in (D50)'
+    calc = ExposureCalculator(gain=gain, readnoise=rn, ape=ape)
+
+    print(f"Camera {camera or '(none)'}: gain={gain:.3f} e-/ADU ({src['gain']}), "
+          f"read noise={rn:.2f} e- ({src['readnoise']}), APE={ape:.3f} ({ape_src})")
+    if (ref.get('GAIN') is not None and src['gain'] != 'header GAIN'
+            and abs(float(ref['GAIN']) - gain) > 0.01 * gain):
+        print(f"  note: the reference header says GAIN={float(ref['GAIN']):.3f}")
+
     # Extract reference conditions
     if args.refimg:
-        magzero_1s, sky_1s, fwhm_ref, exptime_ref, bgsigma_ref, magzero_ref = read_reference_image(args.refimg)
+        exptime_ref, bgsigma_ref = ref['EXPTIME'], ref['BGSIGMA']
+        magzero_ref, fwhm_ref = ref['MAGZERO'], ref['FWHM']
+        sky_1s = calc.sky_brightness_from_bgsigma(bgsigma_ref, exptime_ref)
+        magzero_1s = magzero_ref - 2.5*np.log10(exptime_ref)
         print(f"Reference image: {args.refimg}")
         print(f"  Original: {exptime_ref}s, σ_bg={bgsigma_ref:.1f}, magzero={magzero_ref:.2f}, FWHM={fwhm_ref:.1f}px")
-        print(f"  1s normalized: magzero={magzero_1s:.2f}, sky={sky_1s:.1f} ph/s/px")
-        
+        print(f"  1s normalized: magzero={magzero_1s:.2f}, sky={sky_1s:.1f} e-/s/px (sky + dark current)")
+        if gain**2 * bgsigma_ref**2 < rn**2:
+            print(f"  warning: σ_bg={bgsigma_ref:.1f} ADU = {gain*bgsigma_ref:.1f} e- is below the read noise; "
+                  f"gain or read noise is wrong")
+
         # Use FWHM from command line if provided, otherwise use reference FWHM
         if args.fwhm is not None:
             fwhm = args.fwhm
@@ -189,8 +274,8 @@ def main():
         magzero_1s = args.magzero
         sky_1s = args.sky
         fwhm = args.fwhm
-        print(f"1s normalized conditions: magzero={magzero_1s:.2f}, sky={sky_1s:.1f} ph/s/px, FWHM={fwhm:.1f}px")
-    
+        print(f"1s normalized conditions: magzero={magzero_1s:.2f}, sky={sky_1s:.1f} e-/s/px, FWHM={fwhm:.1f}px")
+
     # Determine target
     if args.snr:
         target_magerror = snr_to_magerror(args.snr)
@@ -198,24 +283,24 @@ def main():
     else:
         target_magerror = args.magerror
         print(f"Target magnitude error: {target_magerror:.4f}")
-    
+
     # Calculate required exposure time
     # the original calculation needs the old zeropoint definition z-10
-    exptime = calculate_exptime(args.magnitude, target_magerror, fwhm, magzero_1s - 10.0, sky_1s)
-    
+    exptime = calc.calculate_exptime(args.magnitude, target_magerror, fwhm, magzero_1s - 10.0, sky_1s)
+
     print(f"\nTarget magnitude: {args.magnitude:.2f}")
     print(f"Required exposure time: {exptime:.1f} seconds")
-    
+
     # Verification (again old definition of magzero)
-    pred_magerror, pred_snr = predict_performance(args.magnitude, exptime, fwhm, magzero_1s - 10, sky_1s)
-    
+    pred_magerror, pred_snr = calc.predict_performance(args.magnitude, exptime, fwhm, magzero_1s - 10, sky_1s)
+
     print(f"\nVerification:")
     print(f"Predicted mag error: {pred_magerror:.4f}")
     print(f"Predicted SNR: {pred_snr:.1f}")
-    
+
     # Show final observing conditions
     final_magzero = magzero_1s + 2.5*np.log10(exptime)
-    final_bgsigma = bgsigma_from_sky_brightness(sky_1s, exptime)
+    final_bgsigma = calc.bgsigma_from_sky_brightness(sky_1s, exptime)
     print(f"Final conditions: magzero={final_magzero:.2f}, bgsigma={final_bgsigma:.1f}")
 
 class ExposureCalculator:
@@ -254,6 +339,7 @@ class ExposureCalculator:
         return -2.5 * np.log10(self.ape * np.pi / 4 * fwhm**2 * (bgsigma * self.gain)**2) + ZERO
 
     def _log_magerror(self, magnitude: float, bgsigma: float, fwhm: float) -> float:
+        magnitude = magnitude - 2.5 * np.log10(self.gain / GAIN_FIT)
         bm = self._break_magnitude(bgsigma, fwhm)
         return sbl(0.2, 0.4, 2.5, magnitude - bm) + 0.2 * bm - 2
 

@@ -62,6 +62,13 @@ Recognised keys (underscores or dashes interchangeable):
   db_phqual         str    OK          PHQUAL values uploaded (ECSVs without PHQUAL pass)
   db_max_fwhm       float              no upload above this FWHM in px (trailing, defocus)
   db_min_idnum      int    50          no upload with fewer matched stars
+  gain              float              [e-/ADU] (asarina-expcalc, observe); over the GAIN
+                                       of the frame, which rts2-camd does not record right
+  readnoise         float              [e-] read noise of one readout
+  readnoise_adu     float              [ADU] the same, as measured from darks (used
+                                       when readnoise is not given: e- = gain x ADU)
+  ape               float              aperture growth parameter of the magnitude error
+                                       model (asarina-observe-apecalfit)
 
 Example /etc/asarina/config:
   [C2]
@@ -98,7 +105,7 @@ _BOOL_KEYS  = frozenset({'sbt_window_patch', 'makak', 'refit_zpn', 'zpn_from_cam
 _INT_KEYS   = frozenset({'sip', 'passes', 'dophot_idlimit', 'dophot_max_stars', 'dophot_workers',
                          'db_min_idnum', 'phcat_back_size', 'min_idnum'})
 _FLOAT_KEYS = frozenset({'pixel_scale', 'phcat_fwhm', 'phcat_aperture', 'dophot_maglim', 'dophot_enlarge',
-                          'gain', 'readnoise', 'ape', 'default_fwhm', 'zp_r', 'db_max_fwhm',
+                          'gain', 'readnoise', 'readnoise_adu', 'ape', 'default_fwhm', 'zp_r', 'db_max_fwhm',
                           'phqual_rs_max', 'kinseries_max_exptime'})
 
 

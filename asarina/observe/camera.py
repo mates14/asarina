@@ -73,7 +73,10 @@ class CameraConfig:
 
         cfg = cls.__new__(cls)
         cfg.gain         = float(d.get('gain',         GAIN))
-        cfg.readnoise    = float(d.get('readnoise',    RN))
+        rn = d.get('readnoise')
+        if rn is None and d.get('readnoise_adu') is not None:
+            rn = cfg.gain * d['readnoise_adu']
+        cfg.readnoise    = float(rn if rn is not None else RN)
         cfg.ape          = float(d.get('ape',          APE))
         cfg.default_fwhm = float(d.get('default_fwhm', 3.0))
         cfg.pixel_scale  = d.get('pixel_scale')   # already float or None from _coerce

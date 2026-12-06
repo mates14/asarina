@@ -89,6 +89,8 @@ from scipy.optimize import minimize_scalar
 # ---------------------------------------------------------------------------
 ZERO = 10
 
+from asarina.observe.expcalc import GAIN_FIT  # noqa: E402
+
 # ---------------------------------------------------------------------------
 # Quality cuts
 # ---------------------------------------------------------------------------
@@ -108,6 +110,7 @@ def _sbl(A, B, N, x):
 
 
 def _log_magerror(mag_rel, bgsigma, fwhm, ape, gain):
+    mag_rel = mag_rel - 2.5 * np.log10(gain / GAIN_FIT)   # the star in electrons, see expcalc
     bm = -2.5 * np.log10(ape * np.pi / 4 * fwhm**2 * (bgsigma * gain)**2) + ZERO
     return _sbl(0.2, 0.4, 2.5, mag_rel - bm) + 0.2 * bm - 2
 
