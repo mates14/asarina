@@ -55,6 +55,10 @@ HIGH_AIRMASS = 2.5      # from here on red stars brighten against a calibration 
 FLARE_ZDECAY = 3.0      # a FLARE raises the status only when it decays this significantly and the
                         # star has a colour: a constant excess is a blend, a saturated or uncoloured
                         # star, the faint end's bias (ORM: 7 real flares 3.0-48.8 sigma, no false one >= 3)
+FLARE_ZDECAY_STAR = 2.0 # ... or this, on a star the flare is expected from: catalogued as a flare star
+                        # (VSX UV type) or a red dwarf inside the box with a significant excess
+                        # (D50 53294: UV ASASSN-18wm, excess 3.8 sigma, decay 2.2 sigma over 15 min)
+FLARE_EXCESS_Z = 3.0    # [sigma] the excess a red dwarf inside the box needs for that
 MARGIN_MIN = 0.5        # [mag] a steady candidate closer than this to its bins' limit is noise
 SPIKE_SIG = 5.0         # [sigma] a single isolated point this far off the rest of a quiet light curve
 SPIKE_QUIET = 4.0       # chi2/(n-1) of the rest below this: the 'trend' was that one point
@@ -445,6 +449,21 @@ EARLY_MATCH = 5.0     # [arcsec] the same candidate in two steps
 CATALOG_DECAY = 5.0   # [sigma] as pyrt transients: a decay this significant is light whatever the catalogue says
 
 
+def _flare_star(c):
+    """A star a flare is expected from: VSX flare-star type (UV, UVN, ...), or a red dwarf inside
+    the error box whose excess is significant."""
+    vtype = (c.get('vsx') or '').split(' ')[0].upper()
+    if any(p.strip().rstrip(':').startswith('UV') for p in vtype.replace('/', '|').replace('+', '|').split('|')):
+        return True
+    ex, err = c.get('excess'), c.get('excess_err')
+    return bool(c.get('red') and c.get('dwarf') and (c.get('dist_box') if c.get('dist_box') is not None else 99) <= 1
+                and ex is not None and err and ex / err >= FLARE_EXCESS_Z)
+
+
+def _flare_zdecay(c):
+    return FLARE_ZDECAY_STAR if _flare_star(c) else FLARE_ZDECAY
+
+
 def _demoted(c, wide):
     """Why the candidate cannot set the status (None: it can)."""
     if 'known' in c:
@@ -461,7 +480,7 @@ def _demoted(c, wide):
         return 'known variable star (VSX %s), within its catalogued range' % c.get('vsx', '')
     if c.get('empty'):
         return 'no light curve'
-    if c['kind'] == 'flare' and not ((c.get('red') or (c.get('colr') or 0) > 0) and (c.get('z_decay') or 0) >= FLARE_ZDECAY):
+    if c['kind'] == 'flare' and not ((c.get('red') or (c.get('colr') or 0) > 0) and (c.get('z_decay') or 0) >= _flare_zdecay(c)):
         return 'constant excess or no colour'
     if c.get('across_verdict') == 'steady':
         return 'steady across the observations'
@@ -696,7 +715,15 @@ def build(obs):
         why = _demoted(c, wide)
         if why:
             c['demoted'] = why
-    cands.sort(key=lambda c: ('demoted' in c, not near(c), c['cls'] not in clear and c.get('across_verdict') != 'fading',
+    def outside(c):
+        # anything outside the error box is downvoted against what is inside it: a steady NEW
+        # out there is usually a hole in the catalogue (to be confirmed by the deep search),
+        # a minor planet or a detection problem (53486: a NEW at 2.7 radii ranked above the
+        # flare at 0.5)
+        db = c.get('dist_box')
+        return db is not None and db > 1
+    cands.sort(key=lambda c: ('demoted' in c, not near(c), outside(c),
+                              c['cls'] not in clear and c.get('across_verdict') != 'fading',
                               bool(c.get('early')), -(c['score'] or 0)))
     cands = cands[:N_CAND]
     for c in cands:
