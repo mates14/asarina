@@ -1,0 +1,106 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Triggers: D50, SBT, FRAM</title>
+<style>
+:root{--bg:#fff;--fg:#222;--mut:#777;--line:#ddd;--likely:#f6c6c6;--cand:#fdf1b8;--none:#eef0f2;--link:#0757a8}
+@media (prefers-color-scheme: dark){:root{--bg:#141414;--fg:#ddd;--mut:#999;--line:#333;--likely:#5a2626;--cand:#4a4120;--none:#262a2e;--link:#8bc0ff}}
+body{font-family:system-ui,sans-serif;margin:0;background:var(--bg);color:var(--fg)}
+header{padding:12px 16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:2}
+h1{font-size:1.2em;margin:0 0 8px}
+.ctl{display:flex;flex-wrap:wrap;gap:12px;align-items:center;font-size:90%}
+.ctl input[type=search]{width:16em;padding:3px 6px}
+.ctl select{padding:2px}
+main{padding:8px 16px}
+table{border-collapse:collapse;width:100%}
+th,td{border-bottom:1px solid var(--line);padding:4px 6px;font-size:88%;vertical-align:top;text-align:left}
+th{position:sticky;top:var(--hh,92px);background:var(--bg);cursor:pointer;white-space:nowrap}
+td.t0{white-space:nowrap;font-variant-numeric:tabular-nums}
+.ev{font-weight:600}.mut{color:var(--mut)}
+a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
+.b{display:inline-block;margin:1px 2px 1px 0;padding:1px 6px;border-radius:4px;background:var(--none);white-space:nowrap}
+.b.likely{background:var(--likely)}.b.candidate{background:var(--cand)}
+.b .k{font-size:80%;color:var(--mut);margin-right:3px}
+.sum{color:var(--mut);font-size:88%;margin:6px 0}
+</style></head><body>
+<header>
+<h1>Trigger follow-up: D50, SBT, FRAM-Auger (Los Leones), FRAM-ORM</h1>
+<div class="ctl">
+ <input type="search" id="q" placeholder="search name, target, class&hellip;">
+ <label>year <select id="year"><option value="">all</option></select></label>
+ <label>type <select id="type"><option value="">all</option><option>GRB</option><option>EP</option><option>SVOM</option><option>other</option></select></label>
+ <label>rating <select id="rate"><option value="0">all</option><option value="2" selected>candidate or likely</option><option value="3">likely</option></select></label>
+ <span id="sites"></span>
+ <span><label><input type="checkbox" id="rt" checked> real time</label> <label><input type="checkbox" id="arch" checked> final</label></span>
+</div>
+<div class="sum" id="sum"></div>
+</header>
+<main><table><thead><tr><th data-k="t0">T0 (UT) &#x25BE;</th><th data-k="event">event</th><th>position</th><th data-k="status">best rating</th></tr></thead><tbody id="tb"></tbody></table>
+<p class="mut">Colour: red = likely, yellow = candidate, grey = nothing found. <i>rt</i> = the real-time page, <i>final</i> = the final reprocessing.
+Ratings are the pipeline's, not verified. The catalogue: <a href="index.json">index.json</a>.</p>
+</main>
+<script>
+const RANK={likely:3,candidate:2,nothing:1};
+let DATA=null, sortKey='t0', sortDir=-1;
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function etype(n){n=n||'';if(/SVOM|ECLAIR/i.test(n))return'SVOM';if(/^EP|\bEP\b/.test(n))return'EP';if(/GRB/.test(n))return'GRB';return'other'}
+function ft(s){if(s==null)return'';return s<600?s.toFixed(0)+' s':s<7200?(s/60).toFixed(1)+' min':(s/3600).toFixed(1)+' h'}
+function badge(t){
+  const kind=t.kind==='rt'?'rt':'final';
+  let txt=t.status||'?';
+  if(t.cls) txt=t.cls+(t.mag?' '+t.mag.toFixed(1):'');
+  if(t.status==='nothing') txt='nothing'+(t.deep_limit?' &gt;'+t.deep_limit.toFixed(1):'');
+  const tip=`${t.name} ${kind}: ${t.status}; ${t.n_obs} obs (${(t.filters||[]).join(',')}), ${ft(t.t_first)} … ${ft(t.t_last)} after T0`+
+    (t.dist_box!=null?`; best ${t.dist_arcmin}′ = ${t.dist_box} box radii`:'')+(t.verdict?'; deep: '+t.verdict:'')+(t.note?'; '+t.note:'');
+  return `<a class="b ${esc(t.status)}" href="${esc(t.kind)}/${esc(t.name)}/" title="${esc(tip)}"><span class="k">${kind}</span>${txt}</a>`;
+}
+function render(){
+  const q=$('q').value.trim().toLowerCase(), yr=$('year').value, ty=$('type').value, rmin=+$('rate').value;
+  const sites=[...document.querySelectorAll('#sites input:checked')].map(x=>x.value);
+  const kinds=[$('rt').checked&&'rt',$('arch').checked&&'arch'].filter(Boolean);
+  let rows=[], ntr=0;
+  for(const ev of DATA.events){
+    const ent=ev.entries.filter(t=>sites.includes(t.site)&&kinds.includes(t.kind));
+    if(!ent.length) continue;
+    const st=Math.max(...ent.map(t=>RANK[t.status]||0));
+    if(st<rmin) continue;
+    if(yr&&!(ev.t0||'').startsWith(yr)) continue;
+    if(ty&&etype(ev.event)!==ty) continue;
+    if(q){const hay=(ev.event+' '+ent.map(t=>t.name+' '+(t.cls||'')+' '+t.status+' '+(t.verdict||'')).join(' ')).toLowerCase(); if(!hay.includes(q)) continue;}
+    rows.push({ev,ent,st}); ntr+=ent.length;
+  }
+  rows.sort((a,b)=>{let x,y;
+    if(sortKey==='status'){x=a.st;y=b.st}else if(sortKey==='event'){x=a.ev.event||'';y=b.ev.event||''}else{x=a.ev.t0||'';y=b.ev.t0||''}
+    return (x<y?-1:x>y?1:0)*sortDir});
+  const order=Object.keys(DATA.sites).filter(s=>sites.includes(s));
+  const head=document.querySelector('thead tr');
+  head.querySelectorAll('.sc').forEach(x=>x.remove());
+  for(const s of order){const th=document.createElement('th');th.className='sc';th.textContent=DATA.sites[s];head.appendChild(th)}
+  $('tb').innerHTML=rows.map(({ev,ent,st})=>{
+    const pos=ev.ra!=null?`${(+ev.ra).toFixed(3)} ${(+ev.dec>=0?'+':'')+(+ev.dec).toFixed(3)}${ev.box!=null?` <span class="mut">box ${ev.box}′</span>`:''}`:'';
+    const best=Object.keys(RANK).find(k=>RANK[k]===st)||'';
+    const cells=order.map(s=>'<td>'+ent.filter(t=>t.site===s).sort((a,b)=>a.kind<b.kind?1:-1).map(badge).join('<br>')+'</td>').join('');
+    return `<tr><td class="t0">${esc((ev.t0||'').replace('T',' ').slice(0,19))}</td><td class="ev">${esc(ev.event)}</td><td>${pos}</td><td>${esc(best)}</td>${cells}</tr>`;
+  }).join('');
+  $('sum').textContent=`${rows.length} events (${ntr} telescope results) of ${DATA.events.length}; catalogue updated ${DATA.updated} UT`;
+  const p=new URLSearchParams({q:$('q').value,year:yr,type:ty,rate:rmin,sites:sites.join(','),kinds:kinds.join(',')});
+  history.replaceState(null,'','#'+p);
+  document.documentElement.style.setProperty('--hh',document.querySelector('header').offsetHeight+'px');
+}
+fetch('index.json',{cache:'no-cache'}).then(r=>r.json()).then(d=>{
+  DATA=d;
+  const p=new URLSearchParams(location.hash.slice(1));
+  const years=[...new Set(d.events.map(e=>(e.t0||'').slice(0,4)).filter(Boolean))].sort().reverse();
+  $('year').innerHTML+=years.map(y=>`<option>${y}</option>`).join('');
+  const want=(p.get('sites')||Object.keys(d.sites).join(',')).split(',');
+  $('sites').innerHTML=Object.entries(d.sites).map(([k,v])=>`<label><input type="checkbox" value="${k}" ${want.includes(k)?'checked':''}> ${esc(v)}</label>`).join(' ');
+  if(p.has('q'))$('q').value=p.get('q'); if(p.has('year'))$('year').value=p.get('year');
+  if(p.has('type'))$('type').value=p.get('type'); if(p.has('rate'))$('rate').value=p.get('rate');
+  if(p.has('kinds')){const k=p.get('kinds').split(',');$('rt').checked=k.includes('rt');$('arch').checked=k.includes('arch')}
+  document.querySelectorAll('header input,header select').forEach(x=>x.addEventListener('input',render));
+  document.querySelectorAll('th[data-k]').forEach(th=>th.addEventListener('click',()=>{
+    if(sortKey===th.dataset.k)sortDir=-sortDir;else{sortKey=th.dataset.k;sortDir=-1}render()}));
+  render();
+}).catch(err=>{$('sum').textContent='index.json could not be read: '+err});
+</script>
+</body></html>
