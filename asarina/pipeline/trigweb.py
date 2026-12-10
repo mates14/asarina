@@ -21,7 +21,7 @@ import argparse, fcntl, glob, html, json, os, re, shutil, subprocess, sys, time
 
 ROOT = os.environ.get('TRIGWEB_ROOT', '/storage/home/mates/public_html/trigger')
 KINDS = ('rt', 'arch')
-RANK = {'likely': 3, 'candidate': 2, 'nothing': 1}
+RANK = {'likely': 3, 'candidate': 2, 'nothing': 1, 'none': 0}
 SITES = {'d50': 'D50', 'sbt': 'SBT', 'll': 'FRAM-Auger', 'orm': 'FRAM-ORM'}
 e = html.escape
 
@@ -80,9 +80,9 @@ def trigger_summary(tdir):
         s = obs_summary(rep, os.path.basename(rep))
         if s:
             obs.append(s)
-    if not obs:
-        return None
     meta = load(os.path.join(tdir, 'trigweb.json'), {})
+    if not obs:
+        return stub_summary(tdir, meta)
     ll = load(os.path.join(tdir, 'summary.json'), {})     # fram-ll-deep's, with the deep verdict
     b = best_obs(obs)
     tr = next((o['trigger'] for o in obs if o['trigger']), None) or {}
@@ -99,6 +99,98 @@ def trigger_summary(tdir):
                 updated=max(o['updated'] or '' for o in obs), verdict=ll.get('verdict'),
                 note=meta.get('note'), obs=[{k: o[k] for k in ('obs', 'filter', 'status', 'cls', 'mag', 'step',
                                                                't_first', 't_last', 'deep_limit', 'airmass')} for o in obs])
+
+
+def why_none(meta):
+    """Why a registered trigger has no report, from the rerun driver's done record."""
+    pr = meta.get('processing')
+    if pr is None:
+        return 'not reprocessed yet'
+    if pr.get('skipped'):
+        return 'not processed: ' + pr['skipped']
+    if not pr.get('frames'):
+        return 'no frames found in the archive'
+    if pr.get('imgproc_ok') == 0:
+        return f"no frame calibrated (0 of {pr['frames']})"
+    obs = pr.get('obs') or {}
+    if not obs and 'imgproc_ok' not in pr:
+        return f"no frame calibrated (0 of {pr['frames']})"
+    if not obs:
+        return f"{pr['frames']} frames, no observation formed"
+    ok = pr.get('imgproc_ok')
+    if ok is not None and ok < pr['frames']:
+        return f"only {ok} of {pr['frames']} frames calibrated: too few for a light-curve step"
+    return f"{pr['frames']} frames: too few for a light-curve step"
+
+
+def stub_summary(tdir, meta):
+    """A trigger that was observed but gave no report: it is listed all the same."""
+    tr = meta.get('trigger')
+    if not tr:
+        return None
+    name = os.path.basename(tdir)
+    pr = meta.get('processing') or {}
+    return dict(name=name, kind=os.path.basename(os.path.dirname(tdir)),
+                site=name.split('-')[0], target=name.split('-', 1)[1],
+                event=tr.get('name'), t0=tr.get('t0'), ra=tr.get('ra'), dec=tr.get('dec'),
+                box=tr.get('errorbox_arcmin'), n_obs=len(pr.get('obs') or {}), t_first=None, t_last=None,
+                deep_limit=None, status='none', reason=why_none(meta), cls=None, mag=None,
+                dist_arcmin=None, dist_box=None, best_obs=None, filters=[], updated=None,
+                verdict=None, note=meta.get('note'), obs=[])
+
+
+SITE_OF = {'D50': 'd50', 'SBT': 'sbt', 'FRAM-ORM': 'orm', 'FRAM-Auger': 'll'}
+DONE_PREFIX = {'d50': 'd50-', 'sbt': 'sbt-', 'orm': 'fram-orm-', 'll': '*-'}
+
+
+def skipped_in(logs):
+    """target -> why the rerun driver skipped it (its 'no frames of ...' log lines)."""
+    out, ok = {}, {}
+    for lf in logs or []:
+        for ln in open(lf, errors='replace'):
+            m = re.search(r'(?:\d{8}-)?(\d+): no frames of \S+ (.*)$', ln)
+            if m:
+                out[m.group(1)] = f"no {m.group(2).strip()} frames (outside this run's scope)"
+            m = re.search(r'(?:\d{8}-)?(\d+)(?: \(.*\))?: (\d+) frames, imgproc ok (\d+)', ln)
+            if m:
+                ok[m.group(1)] = int(m.group(3))
+    return out, ok
+
+
+def register(trigfile, kind, done_dir=None, only=None, sites=None, note=None, logs=None):
+    """Every trigger of a rerun's list (grbinfo cache lines: SITE TARGET T0 RA DEC BOX_DEG TYPE NAME)
+    gets its directory, so that one without any result is listed too."""
+    out, (skipped, calibrated) = [], skipped_in(logs)
+    for ln in open(trigfile):
+        f = ln.split(None, 7)
+        if len(f) < 8 or f[0] not in SITE_OF:
+            continue
+        site, tgt = SITE_OF[f[0]], f[1]
+        if (sites and site not in sites) or (only is not None and tgt not in only):
+            continue
+        tdir = os.path.join(ROOT, kind, f'{site}-{tgt}')
+        os.makedirs(tdir, exist_ok=True)
+        meta = load(os.path.join(tdir, 'trigweb.json'), {})
+        try:
+            box = round(float(f[5]) * 60, 2)
+        except ValueError:
+            box = None
+        meta['trigger'] = dict(name=f[7].strip(), t0=f[2], ra=float(f[3]), dec=float(f[4]),
+                               errorbox_arcmin=box, type=f[6])
+        if done_dir:
+            hits = glob.glob(os.path.join(done_dir, DONE_PREFIX[site] + tgt))
+            meta['processing'] = load(hits[0]) if hits else None
+            if hits and meta['processing'] is None:
+                meta['processing'] = {}
+            if meta['processing'] is not None and 'imgproc_ok' not in meta['processing'] and tgt in calibrated:
+                meta['processing']['imgproc_ok'] = calibrated[tgt]
+            if not hits and tgt in skipped:
+                meta['processing'] = dict(skipped=skipped[tgt])
+        if note is not None and 'note' not in meta:
+            meta['note'] = note
+        dump(os.path.join(tdir, 'trigweb.json'), meta)
+        out.append(tdir)
+    return out
 
 
 # ------------------------------------------------------------------ pages
@@ -125,6 +217,10 @@ def write_page(tdir):
     t = trigger_summary(tdir)
     if not t:
         return
+    if t['status'] == 'none':
+        rows_html = f"<p><b>No result:</b> {e(t['reason'])}.</p>"
+    else:
+        rows_html = None
     kind = 'real time' if t['kind'] == 'rt' else 'final reprocessing'
     other = os.path.join(ROOT, 'arch' if t['kind'] == 'rt' else 'rt', t['name'])
     rows, imgs = [], []
@@ -142,8 +238,8 @@ def write_page(tdir):
 <p><a href="../../">all triggers</a>{f" &middot; <a href='../../{'arch' if t['kind'] == 'rt' else 'rt'}/{e(t['name'])}/'>the {'final reprocessing' if t['kind'] == 'rt' else 'real-time page'}</a>" if os.path.isdir(other) else ''}</p>
 <h1>{e(SITES.get(t['site'], t['site']))} {e(t['target'])}: {e(t['event'] or '')}</h1>
 <p>{kind}. T0 {e(t['t0'] or '?')} UT, {pos}.{(' ' + e(t['note'])) if t['note'] else ''}</p>
-<table><tr><th>observation</th><th>filter</th><th>after T0</th><th>step</th><th>deep limit</th><th>airmass</th><th>rating</th><th>best</th></tr>
-{''.join(rows)}</table>
+{rows_html or f'''<table><tr><th>observation</th><th>filter</th><th>after T0</th><th>step</th><th>deep limit</th><th>airmass</th><th>rating</th><th>best</th></tr>
+{''.join(rows)}</table>'''}
 <p>{''.join(imgs)}</p>
 <p class="mut">trigweb, {time.strftime('%Y-%m-%d %H:%M')} UT</p></body></html>"""
     with open(page + '.tmp', 'w') as f:
@@ -240,6 +336,14 @@ def main(argv):
     a.add_argument('obs', nargs='+')
     p = sub.add_parser('page')
     p.add_argument('tdirs', nargs='+')
+    g = sub.add_parser('register', help="list every trigger of a rerun, results or not")
+    g.add_argument('--arch', action='store_true')
+    g.add_argument('--done', help="the driver's done/ dir: why a trigger gave nothing")
+    g.add_argument('--only', help='a file of target ids (first field): only these')
+    g.add_argument('--site', action='append', help='d50, sbt, orm, ll (default all in the file)')
+    g.add_argument('--note')
+    g.add_argument('--log', action='append', help="the driver's log: the reason a trigger was skipped")
+    g.add_argument('triggers')
     sub.add_parser('catalog')
     args = ap.parse_args(argv)
     os.makedirs(ROOT, exist_ok=True)
@@ -255,6 +359,14 @@ def main(argv):
             write_page(t)
         if not args.no_catalog:
             log(f"{len(done)} trigger(s) updated, {catalog()} in the catalogue")
+    elif args.cmd == 'register':
+        only = None
+        if args.only:
+            only = {ln.split('|')[0].split()[0] for ln in open(args.only) if ln.strip() and ln.split('|')[0].strip().isdigit()}
+        ts = register(args.triggers, 'arch' if args.arch else 'rt', args.done, only, args.site, args.note, args.log)
+        for t in ts:
+            write_page(t)
+        log(f"{len(ts)} trigger(s) registered, {catalog()} in the catalogue")
     elif args.cmd == 'page':
         for t in args.tdirs:
             write_page(t if os.path.isabs(t) else os.path.join(ROOT, t))

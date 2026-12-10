@@ -19,6 +19,7 @@ td.t0{white-space:nowrap;font-variant-numeric:tabular-nums}
 a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
 .b{display:inline-block;margin:1px 2px 1px 0;padding:1px 6px;border-radius:4px;background:var(--none);white-space:nowrap}
 .b.likely{background:var(--likely)}.b.candidate{background:var(--cand)}
+.b.none{background:transparent;border:1px dashed var(--line);color:var(--mut)}
 .b .k{font-size:80%;color:var(--mut);margin-right:3px}
 .sum{color:var(--mut);font-size:88%;margin:6px 0}
 </style></head><body>
@@ -28,18 +29,19 @@ a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
  <input type="search" id="q" placeholder="search name, target, class&hellip;">
  <label>year <select id="year"><option value="">all</option></select></label>
  <label>type <select id="type"><option value="">all</option><option>GRB</option><option>EP</option><option>SVOM</option><option>other</option></select></label>
- <label>rating <select id="rate"><option value="0">all</option><option value="2" selected>candidate or likely</option><option value="3">likely</option></select></label>
+ <label>rating <select id="rate"><option value="0" selected>all observed</option><option value="1">with a result (limits too)</option><option value="2">candidate or likely</option><option value="3">likely</option></select></label>
  <span id="sites"></span>
  <span><label><input type="checkbox" id="rt" checked> real time</label> <label><input type="checkbox" id="arch" checked> final</label></span>
 </div>
 <div class="sum" id="sum"></div>
 </header>
 <main><table><thead><tr><th data-k="t0">T0 (UT) &#x25BE;</th><th data-k="event">event</th><th>position</th><th data-k="status">best rating</th></tr></thead><tbody id="tb"></tbody></table>
-<p class="mut">Colour: red = likely, yellow = candidate, grey = nothing found. <i>rt</i> = the real-time page, <i>final</i> = the final reprocessing.
+<p class="mut">Colour: red = likely, yellow = candidate, grey = nothing found (with the deep limit), dashed = observed but no usable result (the reason given). <i>rt</i> = the real-time page, <i>final</i> = the final reprocessing.
 Ratings are the pipeline's, not verified. The catalogue: <a href="index.json">index.json</a>.</p>
 </main>
 <script>
-const RANK={likely:3,candidate:2,nothing:1};
+const RANK={likely:3,candidate:2,nothing:1,none:0};
+const LABEL={likely:'likely',candidate:'candidate',nothing:'nothing found',none:'no result'};
 let DATA=null, sortKey='t0', sortDir=-1;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -50,6 +52,7 @@ function badge(t){
   let txt=t.status||'?';
   if(t.cls) txt=t.cls+(t.mag?' '+t.mag.toFixed(1):'');
   if(t.status==='nothing') txt='nothing'+(t.deep_limit?' &gt;'+t.deep_limit.toFixed(1):'');
+  if(t.status==='none') txt=esc(t.reason||'no result');
   const tip=`${t.name} ${kind}: ${t.status}; ${t.n_obs} obs (${(t.filters||[]).join(',')}), ${ft(t.t_first)} … ${ft(t.t_last)} after T0`+
     (t.dist_box!=null?`; best ${t.dist_arcmin}′ = ${t.dist_box} box radii`:'')+(t.verdict?'; deep: '+t.verdict:'')+(t.note?'; '+t.note:'');
   return `<a class="b ${esc(t.status)}" href="${esc(t.kind)}/${esc(t.name)}/" title="${esc(tip)}"><span class="k">${kind}</span>${txt}</a>`;
@@ -62,7 +65,7 @@ function render(){
   for(const ev of DATA.events){
     const ent=ev.entries.filter(t=>sites.includes(t.site)&&kinds.includes(t.kind));
     if(!ent.length) continue;
-    const st=Math.max(...ent.map(t=>RANK[t.status]||0));
+    const st=Math.max(...ent.map(t=>RANK[t.status]??0));
     if(st<rmin) continue;
     if(yr&&!(ev.t0||'').startsWith(yr)) continue;
     if(ty&&etype(ev.event)!==ty) continue;
@@ -78,7 +81,7 @@ function render(){
   for(const s of order){const th=document.createElement('th');th.className='sc';th.textContent=DATA.sites[s];head.appendChild(th)}
   $('tb').innerHTML=rows.map(({ev,ent,st})=>{
     const pos=ev.ra!=null?`${(+ev.ra).toFixed(3)} ${(+ev.dec>=0?'+':'')+(+ev.dec).toFixed(3)}${ev.box!=null?` <span class="mut">box ${ev.box}′</span>`:''}`:'';
-    const best=Object.keys(RANK).find(k=>RANK[k]===st)||'';
+    const best=LABEL[Object.keys(RANK).find(k=>RANK[k]===st)]||'';
     const cells=order.map(s=>'<td>'+ent.filter(t=>t.site===s).sort((a,b)=>a.kind<b.kind?1:-1).map(badge).join('<br>')+'</td>').join('');
     return `<tr><td class="t0">${esc((ev.t0||'').replace('T',' ').slice(0,19))}</td><td class="ev">${esc(ev.event)}</td><td>${pos}</td><td>${esc(best)}</td>${cells}</tr>`;
   }).join('');
