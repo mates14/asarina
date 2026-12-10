@@ -182,6 +182,47 @@ def calibrate_sum(series, a, b, dark, flat, crop):
     return acc[crop] if crop is not None else acc
 
 
+REG_GROUP = 2      # sub-frames measured together for the registration (S/N of the guide stars)
+REG_MIN_STARS = 5
+REG_ORDER = int(os.environ.get('KINSTEP_REG_ORDER', '0'))   # 0: whole-pixel shifts (default), 1: bilinear
+
+
+def registered_groups(series, nsub, dark, flat, crop, xy, group=REG_GROUP):
+    """The first nsub sub-frames of a series as calibrated groups of `group`, each shifted onto
+    the mean position of the series (shift-and-add).  Within a series the field moves by a
+    translation (tracking, wind; 53505's first series drifted 5.7 px against a 3 px FWHM), so a
+    shift per group, the median over the guide stars, is enough: no astrometric solution per
+    sub-frame.  The reference is the plain sum, i.e. the mean position the series WCS (solved
+    on the camera's sum) belongs to, so the WCS stays valid for the registered images.
+    Returns (groups, shifts [n_group, 2] px, number of groups measured)."""
+    from scipy.ndimage import shift as nd_shift, median_filter
+    if nsub % group:
+        group = 1
+    ng = nsub // group
+    groups = [calibrate_sum(series, g * group, (g + 1) * group, dark, flat, crop) for g in range(ng)]
+    ref_cen = centroids(np.sum(groups, axis=0), xy)
+    d = np.full((ng, 2), np.nan)
+    for g, img in enumerate(groups):
+        dx, dy, n = bin_shift(img, ref_cen, xy)
+        if n >= REG_MIN_STARS:
+            d[g] = dx, dy
+    ok = np.all(np.isfinite(d), 1)
+    if ok.sum() < max(3, ng // 4):
+        return groups, np.zeros((ng, 2)), int(ok.sum())       # too few stars (clouds): as before
+    idx = np.arange(ng)
+    for c in (0, 1):     # fill the unmeasured groups, smooth the centroid noise over 3 groups
+        d[:, c] = np.interp(idx, idx[ok], d[ok, c])
+        if ng >= 3:
+            d[:, c] = median_filter(d[:, c], size=3, mode='nearest')
+    d -= d.mean(0)       # the registered sum keeps the mean position of the plain one
+    if REG_ORDER == 0:   # whole pixels: no interpolation, the pixel noise stays uncorrelated
+        out = [np.roll(img, (-int(round(dy)), -int(round(dx))), axis=(0, 1)) for img, (dx, dy) in zip(groups, d)]
+    else:
+        out = [nd_shift(img, (-dy, -dx), order=REG_ORDER, mode='nearest') if abs(dx) > 0.05 or abs(dy) > 0.05 else img
+               for img, (dx, dy) in zip(groups, d)]
+    return out, d, int(ok.sum())
+
+
 def mark_accumulated(hdr, n):
     """A sum of n readouts in all, as Andor's accumulate mode: COADDS (what pyrt reads,
     pyrt.utils.camera_config.readouts) and ACCNUM, both n.  The header copied from a raw
@@ -396,6 +437,8 @@ def main():
     ap.add_argument('--points', type=int, default=POINTS, help=f'light-curve points per step (default {POINTS})')
     ap.add_argument('--nsub', type=int, default=96, help='sub-frames used per series (default 96, the rest ignored)')
     ap.add_argument('--ref', action='append', help='reference ECSV per series (repeat, in order)')
+    ap.add_argument('--no-register', dest='register', action='store_false',
+                    help='sum the sub-frames as they are (no shift-and-add within a series)')
     ap.add_argument('--dark', help='dark (of the sub-frame exposure), default as asarina picks')
     ap.add_argument('--flat', help='flat, default as asarina picks')
     ap.add_argument('--filter-terms', default=None,
@@ -450,13 +493,34 @@ def main():
     # 1. series sums and bins
     t = time.time()
     sums, bins = [], []
+    reg_info = {}
     for si, s in enumerate(series):
-        imgs = [calibrate_sum(s, bi * nbin, (bi + 1) * nbin, dark, flat, crop) for bi in range(per_series)]
+        xy = guide_stars(s.ref)
+        if args.register:
+            # shift-and-add: groups of REG_GROUP sub-frames onto the series' mean position
+            groups, gsh, nmeas = registered_groups(s, args.nsub, dark, flat, crop, xy)
+            gsize = args.nsub // len(groups)
+            per_bin = nbin // gsize if nbin % gsize == 0 else None
+            if per_bin is None:      # a bin would split a group: register sub-frame by sub-frame
+                groups, gsh, nmeas = registered_groups(s, args.nsub, dark, flat, crop, xy, group=1)
+                per_bin, gsize = nbin, 1
+            imgs = [np.sum(groups[bi * per_bin:(bi + 1) * per_bin], axis=0) for bi in range(per_series)]
+            rms = float(np.sqrt(np.mean(np.sum(gsh ** 2, 1))))
+            span = float(np.hypot(*(gsh.max(0) - gsh.min(0))))
+            log.info(f"{s.stem}: registered {len(groups)} groups of {gsize} sub-frames "
+                     f"({nmeas} measured): rms {rms:.2f} px, span {span:.2f} px")
+            reg_info[s.stem] = (rms, span)
+            del groups
+        else:
+            imgs = [calibrate_sum(s, bi * nbin, (bi + 1) * nbin, dark, flat, crop) for bi in range(per_series)]
         tot = np.sum(imgs, axis=0)
         sname = f"S{si + 1:02d}-{s.stem}.fits"
         write_image(f"{work}/{sname}", tot, s, 0, args.nsub, expt1)
+        if s.stem in reg_info:
+            with fits.open(f"{work}/{sname}", mode='update') as hf:
+                hf[0].header['KINREG'] = (round(reg_info[s.stem][0], 3), '[px] rms shift of the registered sub-frames')
+                hf[0].header['KINREGSP'] = (round(reg_info[s.stem][1], 3), '[px] span of the registration shifts')
         sums.append(sname)
-        xy = guide_stars(s.ref)
         ref_cen = centroids(tot, xy)
         shifts = []
         for bi, img in enumerate(imgs):
