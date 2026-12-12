@@ -285,8 +285,8 @@ def _known(cands, obs, stepdir, radius=KNOWN_R):
     kra, kde = np.asarray(t['RA'], float), np.asarray(t['DEC'], float)
     kmag, ksrc = np.asarray(t['MAG'], float), np.array([str(x) for x in t['SRC']])
     for c in cands:
-        if _variable(c) or c.get('mag_mean') is None:
-            continue
+        if c['kind'] == 'flare' or _variable(c) or c.get('mag_mean') is None:
+            continue     # a flare is on a catalogued star by definition (53486: demoted as 'known')
         d = np.hypot((kra - c['ra']) * np.cos(np.radians(c['dec'])), kde - c['dec']) * 3600
         best = None
         for src in set(ksrc[d < radius]):
@@ -480,8 +480,17 @@ def _demoted(c, wide):
         return 'known variable star (VSX %s), within its catalogued range' % c.get('vsx', '')
     if c.get('empty'):
         return 'no light curve'
-    if c['kind'] == 'flare' and not ((c.get('red') or (c.get('colr') or 0) > 0) and (c.get('z_decay') or 0) >= _flare_zdecay(c)):
-        return 'constant excess or no colour'
+    if c['kind'] == 'flare':
+        coloured = c.get('red') or (c.get('colr') or 0) > 0
+        if not (coloured and (c.get('z_decay') or 0) >= _flare_zdecay(c)):
+            db = c.get('dist_box')
+            if not (coloured and _flare_star(c) and db is not None and db <= 1):
+                return 'constant excess or no colour'
+            # a flare star inside the box with a significant excess, but too little decay in a
+            # short window to call it: a candidate, not 'likely' (D50 53486, EP 261106.894:
+            # red dwarf at 0.5 radii, excess 4 sigma, decay 1.6 sigma over 15 min)
+            if c['cls'] == 'FLARE':
+                c['cls_search'], c['cls'] = 'FLARE', 'FLARE?'
     if c.get('across_verdict') == 'steady':
         return 'steady across the observations'
     if c['kind'] == 'afterglow' and c.get('across_verdict') != 'fading' and c['cls'] in ('NEW', 'ERRATIC', 'SPIKE') \
