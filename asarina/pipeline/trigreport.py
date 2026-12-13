@@ -59,6 +59,8 @@ FLARE_ZDECAY_STAR = 2.0 # ... or this, on a star the flare is expected from: cat
                         # (VSX UV type) or a red dwarf inside the box with a significant excess
                         # (D50 53294: UV ASASSN-18wm, excess 3.8 sigma, decay 2.2 sigma over 15 min)
 FLARE_EXCESS_Z = 3.0    # [sigma] the excess a red dwarf inside the box needs for that
+SHARP_MIN = 0.6         # a candidate whose FWHM is below this fraction of the stars' is not a star image
+SHARP_N = 3             # ... measured in at least this many of its step's images
 MARGIN_MIN = 0.5        # [mag] a steady candidate closer than this to its bins' limit is noise
 SPIKE_SIG = 5.0         # [sigma] a single isolated point this far off the rest of a quiet light curve
 SPIKE_QUIET = 4.0       # chi2/(n-1) of the rest below this: the 'trend' was that one point
@@ -85,6 +87,9 @@ CUT = 1.5           # [arcmin] candidate cutout side
 CUT_FRAMES = 6      # single frames shown next to the deep cutout
 NEAR_BOX = 3.0      # [error-box radii] or
 NEAR_ARCMIN = 0.5   # [arcmin] "near the trigger" for the order of the candidates
+POS_R90 = 2.146     # a 90 % error-box radius in sigmas of a 2-D Gaussian
+POS_NEAR = 3.0      # [sigma] "near the trigger": within this of the position, box and astrometry
+POS_IN = POS_R90    # [sigma] "inside the box" (90 % of the counterparts)
 WIDE_BOX_ARCMIN = 30.0   # [arcmin] error-box radius above which (Fermi GBM) only a source that
                          # varied during our observation counts: a brightened but steady star is a
                          # regular sight in a box of degrees, worth a mention, never an alert
@@ -299,6 +304,45 @@ def _known(cands, obs, stepdir, radius=KNOWN_R):
             c['known'] = dict(src=best[0], mag=_f(best[1], 2), dist_arcsec=_f(best[2], 1))
 
 
+def _sharpness(cands, sdirs):
+    """FWHM of each afterglow candidate over that of the stars, median over the deep image and the
+    bins of its step (their SExtractor catalogues, *-deep<k>.ecsv, *-[fk]NNNb<k>.ecsv).  A hot or
+    RTS pixel, a cosmic ray is far sharper than any star image: SBT 58628 (GRB 200131A) - a C1 hot
+    pixel 0.53 over the 12 images of step 2 (0 where SExtractor gave up, noise nearby where it
+    did not see it), a noise 'RISING' 0.56, the GRB 1.40."""
+    from astropy.table import Table
+    cache = {}
+    for c in cands:
+        if c['kind'] != 'afterglow' or c['step'] not in sdirs:
+            continue
+        k = c['step']
+        if k not in cache:
+            cat = []
+            fs = sorted(glob.glob(os.path.join(sdirs[k], f'*-deep{k}.ecsv')))
+            fs += sorted(glob.glob(os.path.join(sdirs[k], f'*-[fk][0-9][0-9][0-9]b{k}.ecsv')))
+            for f in fs:
+                try:
+                    t = Table.read(f)
+                    fw = np.asarray(t['FWHM_IMAGE'], float)
+                    ok = (np.asarray(t['FLAGS']) == 0) & (fw > 0)
+                    if ok.sum() < 10:
+                        continue
+                    cat.append((np.asarray(t['ALPHA_J2000'], float), np.asarray(t['DELTA_J2000'], float), fw,
+                                float(np.nanmedian(fw[ok])), abs(float(t.meta.get('PIXEL', 0) or 0)) or None))
+                except Exception:
+                    continue
+            cache[k] = cat
+        r = []
+        for ra, de, fw, med, pix in cache[k]:
+            d = np.hypot((ra - c['ra']) * np.cos(np.radians(c['dec'])), de - c['dec']) * 3600
+            i = int(np.argmin(d))
+            if d[i] <= max(2.0, 1.5 * (pix or 0)):
+                r.append(fw[i] / med)
+        if r:
+            c['sharpness'] = _f(float(np.median(r)), 2)
+            c['sharpness_n'] = len(r)
+
+
 def _defects(cands, obs, stepdir):
     """Mark the candidates that stay on the chip, not on the sky: pyrt.core.deepfield.chip_or_sky
     on the step's frames (the deep search's DEFECT test).  A hot pixel the dark left survives the
@@ -449,6 +493,14 @@ EARLY_MATCH = 5.0     # [arcsec] the same candidate in two steps
 CATALOG_DECAY = 5.0   # [sigma] as pyrt transients: a decay this significant is light whatever the catalogue says
 
 
+def _inbox(c):
+    """Inside the error box: within POS_IN sigma of box and astrometry (dist_sigma), or, in a
+    report without it, within one box radius."""
+    if c.get('inbox') is not None:
+        return bool(c['inbox'])
+    return c.get('dist_box') is not None and c['dist_box'] <= 1
+
+
 def _flare_star(c):
     """A star a flare is expected from: VSX flare-star type (UV, UVN, ...), or a red dwarf inside
     the error box whose excess is significant."""
@@ -456,7 +508,7 @@ def _flare_star(c):
     if any(p.strip().rstrip(':').startswith('UV') for p in vtype.replace('/', '|').replace('+', '|').split('|')):
         return True
     ex, err = c.get('excess'), c.get('excess_err')
-    return bool(c.get('red') and c.get('dwarf') and (c.get('dist_box') if c.get('dist_box') is not None else 99) <= 1
+    return bool(c.get('red') and c.get('dwarf') and _inbox(c)
                 and ex is not None and err and ex / err >= FLARE_EXCESS_Z)
 
 
@@ -470,6 +522,8 @@ def _demoted(c, wide):
         return 'known'
     if 'defect' in c:
         return 'defect'
+    if (c.get('sharpness_n') or 0) >= SHARP_N and c['sharpness'] < SHARP_MIN:
+        return 'sharper than a star (FWHM %.2f of the stars\'): a hot pixel or a cosmic ray' % c['sharpness']
     if c.get('endlow'):
         return 'goes below its quiescent level: a variable or eclipsing star, not a flare'
     if c.get('deepbias'):
@@ -483,8 +537,7 @@ def _demoted(c, wide):
     if c['kind'] == 'flare':
         coloured = c.get('red') or (c.get('colr') or 0) > 0
         if not (coloured and (c.get('z_decay') or 0) >= _flare_zdecay(c)):
-            db = c.get('dist_box')
-            if not (coloured and _flare_star(c) and db is not None and db <= 1):
+            if not (coloured and _flare_star(c) and _inbox(c)):
                 return 'constant excess or no colour'
             # a flare star inside the box with a significant excess, but too little decay in a
             # short window to call it: a candidate, not 'likely' (D50 53486, EP 261106.894:
@@ -693,18 +746,55 @@ def build(obs):
                          np.hypot((o['ra'] - c['ra']) * np.cos(np.radians(c['dec'])), o['dec'] - c['dec']) * 3600 <= rmatch), None)
             if twin is not None:
                 twin['steps'].append(k)
+                order = ('FLARE', 'FADING', 'RISING', 'TURNING')
+                if (c['cls'] in order, c.get('score') or -99) > (twin['cls'] in order, twin.get('score') or -99):
+                    # the step that saw it best (an ordered class first, then the score) gives
+                    # its position, class and light curve (SBT 58628, GRB 200131A: FADING S 4.3
+                    # 1.1" off in step 2, S 3.5 3.3" off in step 4)
+                    steps = twin['steps']
+                    twin.clear()
+                    twin.update(c, step=k, steps=steps)
                 continue
             c['step'], c['steps'] = k, [k]
-            if k != laststep:
-                c['early'] = True
             cands.append(c)
+    for c in cands:
+        if laststep not in c['steps']:
+            c['early'] = True
     # order: near the trigger first (within NEAR_BOX error-box radii or NEAR_ARCMIN), then the clear
     # classes (a decaying flare, an ordered afterglow), then the score; a flare far out in the
     # field is not what the trigger was about
     clear = ('FLARE', 'FADING', 'RISING', 'TURNING')
+    # the position: the error box (a 90 % radius) and our astrometry (the image FWHM) are
+    # Gaussian; d / sigma says how far, the likelihood ratio exp(-d^2 / 2 sigma^2) how much
+    # less likely the counterpart than one at the position.  A box smaller than the image never
+    # pushes a source out (58628: box 0.6", FWHM 7.3", the GRB 3.3" off was '5.4 radii')
+    fwhm_of = {si['step']: si.get('fwhm_arcsec') for si in step_info}
+    for c in cands:
+        da, db = c.get('dist_arcmin'), c.get('dist_box')
+        if trig is not None and np.isfinite(trig['errorbox'] or np.nan):
+            box = trig['errorbox'] * 3600
+            d = np.hypot((c['ra'] - trig['ra'] + 180) % 360 - 180, 0) * np.cos(np.radians(trig['dec']))
+            d = np.hypot(d, c['dec'] - trig['dec']) * 3600
+        elif trig is None and da is not None and db:
+            # no trigger record here (the rerun host cannot look it up): pyrt's own distance
+            # and its box radius, dist / dist_box
+            d = da * 60
+            box = d / db
+        else:
+            continue
+        sb = box / POS_R90
+        sa = (fwhm_of.get(c['step']) or 0) / 2.355
+        sig = max(np.hypot(sb, sa), 1.0)
+        c['dist_sigma'] = _f(d / sig, 2)
+        c['pos_dex'] = _f(-0.5 * (d / sig) ** 2 / np.log(10), 2)    # log10 of the likelihood ratio
+        c['inbox'] = bool(d / sig <= POS_IN)
     def near(c):
-        db, da = c.get('dist_box'), c.get('dist_arcmin')
-        return (db is None and da is None) or (db is not None and db <= NEAR_BOX) or (da is not None and da <= NEAR_ARCMIN)
+        ds, db, da = c.get('dist_sigma'), c.get('dist_box'), c.get('dist_arcmin')
+        if ds is None:
+            # no error box known (GRB 251227.000: SVOM without one): NEAR_ARCMIN of the position
+            return (db is None and da is None) or (db is not None and db <= NEAR_BOX) or \
+                (da is not None and da <= NEAR_ARCMIN)
+        return ds <= POS_NEAR or (db is not None and db <= NEAR_BOX)
     wide = trig is not None and trig['errorbox'] * 60 > WIDE_BOX_ARCMIN
     frames_of = {}
     for c in cands:
@@ -719,21 +809,22 @@ def build(obs):
     ape = np.nanmedian([t.meta.get('APERTURE', np.nan) * t.meta.get('PIXEL', np.nan) for t in bins_last])
     _known(cands, obs, last, radius=max(KNOWN_R, float(ape)) if np.isfinite(ape) else KNOWN_R)
     _defects(cands, obs, last)
+    _sharpness(cands, sdirs)
     _across(cands, _siblings(obs, meta.get('TARGET')), t0, str(meta.get('FILTER', '')))
     for c in cands:
         why = _demoted(c, wide)
         if why:
             c['demoted'] = why
-    def outside(c):
-        # anything outside the error box is downvoted against what is inside it: a steady NEW
-        # out there is usually a hole in the catalogue (to be confirmed by the deep search),
-        # a minor planet or a detection problem (53486: a NEW at 2.7 radii ranked above the
-        # flare at 0.5)
-        db = c.get('dist_box')
-        return db is not None and db > 1
-    cands.sort(key=lambda c: ('demoted' in c, not near(c), outside(c),
+    # then the score, less the position's likelihood ratio (in dex): the further from the
+    # position, the smoothly lower (53486: a NEW at 2.7 radii no longer above the flare at 0.5)
+    # anything outside the error box (box and astrometry, _inbox) ranks after what is inside it:
+    # a steady NEW out there is usually a hole in the catalogue, a minor planet or a detection
+    # problem (D50 53486: a NEW at 2.7 radii above the flare at 0.5; ORM GRB 260917B: a RISING
+    # 16' out of 8.8' above the SPIKE inside).  Not a cap on the status: trigger boxes are too
+    # often off (GRB 251018A at 2.1 radii, GRB 261029A at 2.05, both the afterglow)
+    cands.sort(key=lambda c: ('demoted' in c, not near(c), not _inbox(c),
                               c['cls'] not in clear and c.get('across_verdict') != 'fading',
-                              bool(c.get('early')), -(c['score'] or 0)))
+                              bool(c.get('early')), -((c['score'] or 0) + (c.get('pos_dex') or 0))))
     cands = cands[:N_CAND]
     for c in cands:
         c['id'] = _key(c)     # rounded position: the same for the same source in every step and telescope
@@ -751,11 +842,17 @@ def build(obs):
         # counterpart (FRAM LL 52007: TURNING 11' out of a 0.08' box; GRB 190919A: FADING
         # 13' out of 1.5', the afterglow itself NEW inside the box)
         status = 'candidate'
+    if status == 'likely' and best.get('kind') == 'flare' and not _inbox(best):
+        # a flare out of the box is a field flare star's, not the trigger's: flare stars are
+        # everywhere (EP260806a: FLARE 8' out of 3.1', the counterpart a 19 mag source; GRB
+        # 221012.906: 2.8 radii).  Afterglow classes are not capped: trigger boxes are too often
+        # off (GRB 251018A at 2.1 radii, GRB 261029A at 2.05)
+        status = 'candidate'
     if status == 'candidate' and not near(best):
         # nothing near the trigger: an unordered or steady source far outside the box is not
         # its counterpart and must not steer the follow-up (still listed below)
         status = 'nothing'
-    if best is not None and best['cls'] == 'ERRATIC' and (best.get('dist_box') or 99) <= 1 and \
+    if best is not None and best['cls'] == 'ERRATIC' and _inbox(best) and \
             (best.get('z_var') or 0) >= ERRATIC_ZVAR and (best.get('margin') or 0) >= ERRATIC_MARGIN:
         # inside the box, uncatalogued, bright and strongly variable without order: an afterglow
         # with flares (GRB 250702F at D50, 19 sigma, 3.7 mag above the limit), not noise
@@ -806,7 +903,10 @@ def build(obs):
         except Exception as e:
             print(f"trigreport: {what}: {e}", file=sys.stderr)
     try:
-        sj = json.load(open(os.path.join(last, 'step.json')))
+        # the step that decided the top candidate shows it (58628: the GRB was over at 300 s,
+        # the last step from 500 s showed clean sky at both candidates)
+        cstep = sdirs.get(rec['candidates'][0]['step'], last) if rec['candidates'] else last
+        sj = json.load(open(os.path.join(cstep, 'step.json')))
         fr = [p for p in (os.path.join(obs, 'frames', n + '.fits') for n in sj.get('frames', [])) if os.path.exists(p)]
         items = [(f"{i + 1} {c['cls']}{' known' if 'known' in c else ''}{' VAR' if c.get('knownvar') else ''}{' DEFECT' if 'defect' in c else ''} "
                   f"{_mag(c):.1f}", c['ra'], c['dec'])
@@ -814,7 +914,7 @@ def build(obs):
         if rec['trigger']:
             items.insert(0, ('trigger', rec['trigger']['ra'], rec['trigger']['dec']))
         cpath = os.path.join(out, 'cutouts.png')
-        rec['cutouts'] = plot_cutouts(items, os.path.join(last, 'deep.fits'), fr, cpath, t0=t0)
+        rec['cutouts'] = plot_cutouts(items, os.path.join(cstep, 'deep.fits'), fr, cpath, t0=t0)
         if not rec['cutouts'] and os.path.exists(cpath):
             os.remove(cpath)
     except Exception as e:
@@ -1235,7 +1335,7 @@ def message(rec, previous):
     # a message wakes people up: only a light curve that says something (an ordered afterglow,
     # a decaying flare) or a flare-star candidate inside the error box; a steady NEW, an ERRATIC
     # or a one-bin SPIKE stay on the page
-    inbox = best.get('dist_box') is not None and best['dist_box'] <= 1
+    inbox = _inbox(best)
     if not (best['cls'] in ('FADING', 'RISING', 'TURNING', 'FLARE') or (best['cls'] == 'FLARE?' and inbox)):
         return None
     if rec.get('wide') and not _variable(best):
