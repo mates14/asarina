@@ -1,0 +1,12 @@
+#!/bin/sh
+# fram-ll-gate - forced command of fram-pc's key (id_fram_zeus) in ~/.ssh/authorized_keys:
+#   command="/storage/home/mates/fram-ll/bin/fram-ll-gate",no-pty,no-port-forwarding,no-X11-forwarding,no-agent-forwarding ssh-ed25519 AAAA... fram-pc
+# allows: rsync into fram-ll/ (rrsync, writes only), fram-ll-frame <raw paths>, fram-ll-deep.py <obsname>
+D=/storage/home/mates/fram-ll
+set -- $SSH_ORIGINAL_COMMAND
+case "$1" in
+  rsync)          exec /usr/bin/rrsync -wo -no-lock "$D" ;;
+  fram-ll-frame|*/fram-ll-frame)  shift; exec "$D/bin/fram-ll-frame" "$@" ;;
+  */fram-ll-deep.py|fram-ll-deep.py) shift; exec python3 "$D/bin/fram-ll-deep.py" "$@" >> "$D/deep.log" 2>&1 ;;
+  *) echo "fram-ll-gate: not allowed: $SSH_ORIGINAL_COMMAND" >&2; exit 1 ;;
+esac

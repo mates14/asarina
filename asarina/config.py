@@ -5,6 +5,11 @@ Config files are read in cascade order; later files override earlier ones:
   2. ~/.config/asarina/config — per-user override
   --config FILE replaces the cascade and reads only the named file.
 
+  include = FILE[,FILE...] in a file's [DEFAULT] reads those files first (relative to the
+  including file's directory, ~ expanded), so the file overrides them key by key: a site's
+  camera settings once (the repo's sites/<site>/asarina.conf), and per mode (real time,
+  archive, rerun) a small file with include = that one plus its own output paths.
+
   [DEFAULT]        — baseline defaults applied to every camera
   [<camera_name>]  — overrides for a specific camera (matched against CCD_NAME
                      from the FITS header, case-insensitive)
@@ -113,6 +118,25 @@ def _norm(key: str) -> str:
     return key.lower().replace('-', '_')
 
 
+def _read_with_includes(cp, path: str, depth: int = 0) -> None:
+    """Read path into cp, its [DEFAULT] include = files first.  A missing included file is an
+    error: a mode file without its camera settings would process with the built-in defaults."""
+    if depth > 8:
+        raise ValueError(f'asarina config: include nested too deep at {path}')
+    head = configparser.ConfigParser(default_section=None, interpolation=None)
+    head.read(path)
+    inc = head['DEFAULT'].get('include') if 'DEFAULT' in head else None
+    for p in (inc or '').split(','):
+        p = p.strip()
+        if not p:
+            continue
+        p = os.path.join(os.path.dirname(os.path.abspath(path)), os.path.expanduser(p))
+        if not os.path.exists(p):
+            raise FileNotFoundError(f'asarina config {path}: include {p} does not exist')
+        _read_with_includes(cp, p, depth + 1)
+    cp.read(path)
+
+
 def load_config(config_file: Optional[str] = None,
                 camera: Optional[str] = None) -> dict:
     """Return merged config dict: built-in defaults → config file(s) → camera section.
@@ -127,11 +151,13 @@ def load_config(config_file: Optional[str] = None,
     if config_file is not None:
         path = os.path.expanduser(config_file)
         if os.path.exists(path):
-            cp.read(path)
+            _read_with_includes(cp, path)
     else:
         for p in (SYSTEM_CONFIG_FILE, os.path.expanduser(USER_CONFIG_FILE)):
             if os.path.exists(p):
-                cp.read(p)
+                _read_with_includes(cp, p)
+    if 'DEFAULT' in cp:
+        cp.remove_option('DEFAULT', 'include')
 
     result = {}
     if 'DEFAULT' in cp:

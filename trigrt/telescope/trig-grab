@@ -12,7 +12,7 @@
 # (the end of its last frame's exposure); zeus then runs the final light-curve step.
 # Returns at once and always succeeds: nothing it does may delay or break RTS2's own processing
 # (no output, every descriptor of the background job closed, so rts2-imgproc does not wait on it).
-# Site settings: /home/mates/etc/trigrt.conf (SITE, CAMS, RUN_AS, SPOOL; see trigrt/sites/<site>/).
+# Site settings: /home/mates/etc/trigrt.conf (SITE, CAMS, RUN_AS, SPOOL; see sites/<site>/ in the asarina repo).
 f=$1
 CONF=${TRIGRT_CONF:-/home/mates/etc/trigrt.conf}
 [ -f "$f" ] && [ -r "$CONF" ] || exit 0

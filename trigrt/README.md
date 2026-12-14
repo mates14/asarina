@@ -1,6 +1,6 @@
 # trigrt - the real-time trigger chain of a telescope, processed on zeus (any site)
 
-One code for every site (FRAM LL, FRAM-ORM, ...); a site is a directory of settings in `sites/<site>/`.
+One code for every site (FRAM LL, FRAM-ORM, ...); a site is a directory of settings in the repo's top-level `sites/<site>/`.
 
 ```
 telescope                                         zeus (ROOT = the site's real-time root)
@@ -23,8 +23,11 @@ telescope                                         zeus (ROOT = the site's real-t
 - `zeus/trig-gate`, `zeus/trig-frame`, `zeus/trig-deep.py`: run from the asarina checkout on zeus.
 - `zeus/trig-site-init SITE ROOT`: makes ROOT (etc/trigrt.conf, etc/asarina.conf, kin/step-hook, raw, log)
   and prints the authorized_keys line.
-- `sites/<site>/`: `trigrt.conf` (zeus: SITE, TEL, TITLE, SRC, CALIB_ROOT, ASARINA_CONF), `asarina.conf`,
-  `telescope.conf` (SITE, CAMS, TEL, RUN_AS, ZEUS, KEY, DB).
+- `../sites/<site>/`: `trigrt.conf` (zeus: SITE, TEL, TITLE, SRC, CALIB_ROOT, ASARINA_CONF), `asarina.conf`
+  (the camera settings, shared by real time, archive and reruns: a root's etc/asarina.conf has
+  `include =` it and adds its output paths), `telescope.conf` (SITE, CAMS, TEL, RUN_AS, ZEUS, KEY, DB).
+- `zeus/trigger-rerun.py --root ROOT --tel ...`: the chain on archived raw frames, as if in real time.
+- `legacy/fram-ll/`: the LL chain before trigrt.
 
 The camera is the frame's CCD_NAME, or the queue directory (`/images/queue/<night>/<cam>/`) where the header
 has none (FRAM-ORM). Any frame of another OBSID ends a trigger observation (a WF-only one too).
