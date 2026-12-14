@@ -1,0 +1,67 @@
+#!/bin/bash
+# trig-upload - trigger real time, telescope side (any site): send the trigger frames trig-grab
+# spooled (SPOOL) to zeus and have zeus process them (trig-frame), at once.  Started by trig-grab
+# for every frame; one instance runs (flock), the others exit, and it loops until the spool is
+# empty, so frames that arrive meanwhile go in the next round, several at once.  A failed round
+# (the link drops, is slow) is retried every RETRY s until it goes through: nothing is lost, the
+# analysis just comes later.  Frames are fpacked (imcopy) to halve the upload.
+# The end of an observation (end-<obsid>.txt, written by trig-grab when the next frame's OBSID
+# differs) goes the same way.  Each round also sends the trigger records of the spooled targets
+# (T0, position, error box: a read-only select from the RTS2 database), as zeus cannot ask it.
+# Uses the restricted key KEY (forced command trig-gate on zeus: rsync into the site's root
+# only, trig-frame).  Site settings: ~/etc/trigrt.conf.  Log: ~/log/trig-upload.log
+CONF=${TRIGRT_CONF:-$HOME/etc/trigrt.conf}
+SITE=; TEL=; ZEUS=mates@zeus.asu.cas.cz; KEY=$HOME/.ssh/id_trig_zeus; DB=stars; SPOOL=
+. "$CONF" || exit 1
+SPOOL=${SPOOL:-$HOME/spool/$SITE}
+SSH=${TRIGRT_SSH:-"ssh -o BatchMode=yes -o ConnectTimeout=20 -o StrictHostKeyChecking=accept-new -o IdentitiesOnly=yes -i $KEY"}   # TRIGRT_SSH: a test transport
+unset SSH_AUTH_SOCK    # always the restricted key, also when started by hand with a forwarded agent
+LOG=$HOME/log/trig-upload.log
+RETRY=20
+IMCOPY=$(command -v imcopy || echo "$HOME/bin/imcopy")
+mkdir -p "$HOME/log" "$HOME/.cache" "$SPOOL"
+exec 9> "$HOME/.cache/trig-upload.lock"
+flock -n 9 || exit 0
+exec >> "$LOG" 2>&1
+log() { echo "$(date -u '+%y-%m-%d %H:%M:%S') $*"; }
+
+trigger_lines() {   # pyrt grbinfo cache lines (TEL) for the targets in the spool
+  for t in $(find . -mindepth 2 -maxdepth 2 -type d | cut -d/ -f3 | sort -u); do
+    case "$t" in *[!0-9]*) continue ;; esac
+    psql -X -At -F '|' "$DB" -c "select to_char(g.grb_date,'YYYY-MM-DD\"T\"HH24:MI:SS.MS'), g.grb_ra, g.grb_dec, g.grb_errorbox, g.grb_type, t.tar_name from grb g join targets t on t.tar_id=g.tar_id where g.tar_id=$t order by g.grb_last_update desc limit 1" 2>/dev/null |
+      awk -F'|' -v t=$t -v tel="$TEL" 'NF>=5 {n=$6; gsub(/ +/, " ", n); printf "%s %s %s %.6f %.6f %.6g %s %s\n", tel, t, $1, $2, $3, $4, $5, n}'
+  done
+}
+
+cd "$SPOOL" || exit 1
+while :; do
+  # pack what trig-grab finished copying (its partial copies are dot files)
+  for f in $(find . -name '[0-9]*.fits' | sort); do
+    if [ ! -f "$f.fz" ]; then
+      rm -f "$f.fz.part"
+      if ! { "$IMCOPY" "$f" "$f.fz.part[compress]" >/dev/null 2>&1 && mv "$f.fz.part" "$f.fz"; }; then
+        log "imcopy failed: $f, sent unpacked"
+        rm -f "$f.fz.part"; continue
+      fi
+    fi
+    rm -f "$f"
+  done
+  # the frames, and the end markers of finished observations (zeus takes them once the frames
+  # before them are processed, so they may go in the same round)
+  todo=$(find . -name '[0-9]*.fits.fz' -o -name '[0-9]*.fits' -o -name 'end-[0-9]*.txt' | sort | sed 's|^\./||')
+  [ -n "$todo" ] || break
+  mkdir -p .meta; trigger_lines > .meta/triggers-$SITE.dat
+  t=$(date +%s)
+  # rsync -R keeps <night>/<target>/<camera>/ under raw/; trig-gate maps paths into the site's
+  # root (a directory as the target: rrsync garbles a single-file one)
+  if rsync -R -t --timeout=120 -e "$SSH" $todo $ZEUS:raw/ &&
+     { [ ! -s .meta/triggers-$SITE.dat ] || rsync -t --timeout=60 -e "$SSH" .meta/triggers-$SITE.dat $ZEUS:./; } &&
+     $SSH $ZEUS trig-frame $(printf 'raw/%s ' $todo); then
+    log "sent $(echo $todo | wc -w) file(s) in $(( $(date +%s) - t )) s: $(echo $todo | tr '\n' ' ')"
+    rm -f $todo
+  else
+    log "upload of $(echo $todo | wc -w) file(s) failed, retry in $RETRY s"
+    sleep $RETRY
+  fi
+done
+find . -mindepth 1 -type d -empty -not -name .meta -delete 2>/dev/null

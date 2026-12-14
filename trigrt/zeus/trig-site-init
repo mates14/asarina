@@ -1,0 +1,16 @@
+#!/bin/bash
+# trig-site-init SITE ROOT - set up a site's real-time root on zeus from trigrt/sites/SITE:
+# ROOT/{etc/trigrt.conf, etc/asarina.conf, kin/step-hook, raw, log}.  Existing files are kept.
+set -e
+S=$1; R=$2
+B=$(dirname "$(readlink -f "$0")")
+T=$B/../sites/$S
+[ -n "$S" ] && [ -n "$R" ] && [ -f "$T/trigrt.conf" ] || { echo "usage: trig-site-init SITE ROOT (sites: $(ls $B/../sites))" >&2; exit 1; }
+mkdir -p "$R"/{etc,kin,raw,log}
+[ -e "$R/etc/trigrt.conf" ] || cp "$T/trigrt.conf" "$R/etc/"
+[ -e "$R/etc/asarina.conf" ] || [ ! -f "$T/asarina.conf" ] || cp "$T/asarina.conf" "$R/etc/"
+R=$(readlink -f "$R")
+[ -e "$R/kin/step-hook" ] || { printf '#!/bin/sh\n# kinseries step hook (ROOT/kin/step-hook): the deep search of the observation, then publish\nexec python3 %s/trig-deep.py --root %s "$1" >> %s/deep.log 2>&1\n' "$(readlink -f "$B")" "$R" "$R" > "$R/kin/step-hook"; chmod +x "$R/kin/step-hook"; }
+echo "$R: $(ls "$R" | tr '\n' ' ')"
+echo "authorized_keys line for the telescope's key:"
+echo "command=\"$(readlink -f "$B")/trig-gate $R\",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding <key>"

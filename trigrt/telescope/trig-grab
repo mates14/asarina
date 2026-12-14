@@ -1,0 +1,70 @@
+#!/bin/sh
+# trig-grab <queued frame> - trigger real time, telescope side (any site): the first line of
+# /etc/rts2/img_process (run as root by rts2-imgproc for every new frame, before the astrometry
+# moves it out of /images/queue/<night>/<camera>/):
+#   /home/mates/bin/trig-grab "$1"
+# A trigger frame (TARGET >= 50000) of one of the site's cameras (CAMS) is copied at once to
+# SPOOL/<night>/<target>/<camera>/ (the archive's layout) and the uploader (trig-upload, as
+# RUN_AS) is started.  The camera is CCD_NAME, or the queue directory where the header has none.
+# It sees every frame, so it also tells when a trigger observation is over: the first frame of
+# another observation (OBSID) leaves end-<obsid>.txt beside that observation's frames, one line:
+#   observation <obsid> target <target> ended <unix s> <ISO UT> frames <n> last <frame>
+# (the end of its last frame's exposure); zeus then runs the final light-curve step.
+# Returns at once and always succeeds: nothing it does may delay or break RTS2's own processing
+# (no output, every descriptor of the background job closed, so rts2-imgproc does not wait on it).
+# Site settings: /home/mates/etc/trigrt.conf (SITE, CAMS, RUN_AS, SPOOL; see trigrt/sites/<site>/).
+f=$1
+CONF=${TRIGRT_CONF:-/home/mates/etc/trigrt.conf}
+[ -f "$f" ] && [ -r "$CONF" ] || exit 0
+SITE=; CAMS=; RUN_AS=mates; SPOOL=
+. "$CONF" 2>/dev/null || exit 0
+[ -n "$SITE" ] && [ -n "$CAMS" ] || exit 0
+UHOME=$(getent passwd "$RUN_AS" | cut -d: -f6)
+SPOOL=${SPOOL:-$UHOME/spool/$SITE}
+STATE=$SPOOL/.current        # <obsid> <target> <night> <end unix s> <frames> <last frame> <camera>
+hdr=$(head -c 28800 "$f" 2>/dev/null | fold -w 80)
+key() { printf '%s\n' "$hdr" | sed -n "s/^$1 *= *'\{0,1\}\([-A-Za-z0-9.]*\).*/\1/p" | head -1; }
+tgt=$(key TARGET); cam=$(key CCD_NAME); obsid=$(key OBSID); ctime=$(key CTIME); exptime=$(key EXPTIME)
+# /images/queue/<night>/<camera>/<frame>.fits
+qcam=$(basename "$(dirname "$f")")
+[ -n "$cam" ] || cam=$qcam
+night=$(basename "$(dirname "$(dirname "$f")")")
+case "$night" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;; *) night=$(date -u +%Y%m%d) ;; esac
+trigger=0
+if [ -n "$tgt" ] && [ "$tgt" -ge 50000 ] 2>/dev/null; then
+  for c in $CAMS; do [ "$cam" = "$c" ] && trigger=1; done
+fi
+name=$(basename "$f")
+ended=0
+{
+  mkdir -p "$SPOOL" || exit 0
+  exec 8>> "$SPOOL/.lock"
+  flock -w 10 8          # two rts2-imgproc run at once
+  # any frame of another observation ends it (a WF-only one too); the cameras of one
+  # observation share its OBSID
+  if [ -s "$STATE" ]; then
+    read -r s_obs s_tgt s_night s_end s_n s_last s_cam < "$STATE"
+    if [ -n "$obsid" ] && [ "$obsid" != "$s_obs" ]; then
+      d=$SPOOL/$s_night/$s_tgt/${s_cam:-$cam}
+      mkdir -p "$d" &&
+      echo "observation $s_obs target $s_tgt ended $s_end $(date -u -d "@$s_end" +%Y-%m-%dT%H:%M:%SZ) frames $s_n last $s_last" > "$d/.end-$s_obs.part" &&
+      mv "$d/.end-$s_obs.part" "$d/end-$s_obs.txt"
+      rm -f "$STATE"; ended=1
+    fi
+  fi
+  if [ $trigger = 1 ]; then
+    dir=$SPOOL/$night/$tgt/$cam
+    mkdir -p "$dir" &&
+    cp "$f" "$dir/.$name.part" &&
+    mv "$dir/.$name.part" "$dir/$name"
+    n=1
+    [ -s "$STATE" ] && read -r s_obs s_tgt s_night s_end s_n s_last s_cam < "$STATE" && [ "$s_obs" = "$obsid" ] && n=$((s_n + 1))
+    end=$(awk -v c="${ctime:-0}" -v e="${exptime:-0}" 'BEGIN {printf "%d", c + e + 0.5}')
+    echo "$obsid $tgt $night $end $n $name $cam" > "$STATE"
+  fi
+  chown -R "$RUN_AS:" "$SPOOL" 2>/dev/null
+} >/dev/null 2>&1
+[ $trigger = 1 ] || [ $ended = 1 ] || exit 0
+RUNUSER=/usr/sbin/runuser; [ -x $RUNUSER ] || RUNUSER=/sbin/runuser     # Debian: either
+setsid "$RUNUSER" -u "$RUN_AS" -- "$UHOME/bin/trig-upload" </dev/null >/dev/null 2>&1 &
+exit 0

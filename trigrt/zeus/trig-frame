@@ -1,0 +1,75 @@
+#!/bin/bash
+# trig-frame ROOT <raw/night/target/cam/frame.fits.fz | .../end-<obsid>.txt> ... - trigger real
+# time on zeus (any site): unpack the uploaded frames, calibrate + solve + photometry (asarina
+# imgproc with the site's config), queue them for kinseries (its runner starts itself in
+# ROOT/kin/ and runs each light-curve step as soon as enough frames are in; the step hook
+# ROOT/kin/step-hook runs the deep search and publishes the page, trig-deep.py).
+# end-<obsid>.txt (trig-grab: the observation is over, "observation <obsid> target <t> ended
+# <unix s> <ISO> frames <n> last <frame>"): once every frame of it up to <frame> has been
+# processed (here or by an earlier call still running: <frame>.done stamps), the runner is told
+# (kinseries --end) and runs the final step on what the ladder left.
+# Called over ssh (trig-gate) by the telescope's uploader (trig-upload) right after the rsync;
+# detaches, so the call returns at once.  A batch (catching up after a link outage) is processed
+# FRAME_JOBS at a time.  Paths relative to ROOT, under raw/.
+# Site settings: ROOT/etc/trigrt.conf.  Log: ROOT/log/frame.log - per frame its delay after the
+# exposure start at arrival and when done.
+D=$(readlink -f "$1"); shift
+B=$(dirname "$(readlink -f "$0")")
+cd "$D" || exit 1
+SITE=; SRC=; CALIB_ROOT=; ASARINA_CONF=etc/asarina.conf
+. etc/trigrt.conf || exit 1
+mkdir -p log
+files=(); ends=()
+for a in "$@"; do
+  case "$a" in *..*) echo "trig-frame: bad path: $a" >&2; continue ;; esac
+  case "$a" in
+    raw/*/end-[0-9]*.txt) [ -f "$a" ] && ends+=("$a") ;;
+    raw/*.fits.fz|raw/*.fits) [ -f "$a" ] && files+=("$a") ;;
+    *) echo "trig-frame: not under raw/: $a" >&2 ;;
+  esac
+done
+[ ${#files[@]} -gt 0 ] || [ ${#ends[@]} -gt 0 ] || exit 0
+export D B CONFIG="$D/$ASARINA_CONF" TERM=xterm
+[ -n "$SRC" ] && export PYTHONPATH=$SRC
+[ -n "$CALIB_ROOT" ] && export ASARINA_CALIB_ROOT=$CALIB_ROOT
+setsid nohup bash -c '
+  python3 $B/trig-deep.py --root $D --triggers
+  one() {
+    f=$1; raw=${f%.fz}; t=$(date +%s)
+    if [ "$raw" != "$f" ]; then
+      funpack -O "$raw.tmp" "$f" && mv "$raw.tmp" "$raw" || { echo "funpack failed: $f"; touch "$f.done"; return; }
+    fi
+    ct=$(head -c 28800 "$raw" | fold -w 80 | sed -n "s/^CTIME   = *\([0-9]*\).*/\1/p" | head -1)
+    ct=${ct:-$t}
+    out=$(timeout 600 python3 -m asarina.pipeline.imgproc --config $CONFIG --kinseries-queue "$D/$raw" 2>&1 | tail -2 | tr "\n" " ")
+    now=$(date +%s)
+    echo "$(date -u "+%y-%m-%d %H:%M:%S") $raw arrived T+$((t - ct))s, processed in $((now - t))s, done T+$((now - ct))s | $out"
+    # the packed upload is the archive copy
+    [ "$raw" != "$f" ] && rm -f "$raw"
+    touch "$f.done"
+  }
+  end() {   # raw/<night>/<target>/<cam>/end-<obsid>.txt
+    m=$1; dir=$(dirname "$m")
+    read -r _ obsid _ tgt _ ended _ _ nfr _ last < "$m"
+    for i in $(seq 180); do          # up to 30 min for the frames before it
+      pending=0
+      for x in "$dir"/[0-9]*.fits.fz "$dir"/[0-9]*.fits; do
+        [ -e "$x" ] || continue
+        s=$(basename "$x"); [[ "${s:0:18}" > "${last:0:18}" ]] && continue
+        [ -e "${x}.done" ] || [ -e "${x%.fits}.fits.fz.done" ] || pending=$((pending + 1))
+      done
+      [ $pending = 0 ] && break
+      sleep 10
+    done
+    python3 -m asarina.pipeline.kinseries --dir $D/kin --end "$obsid" ${ended:+--end-ctime $ended} >/dev/null
+    echo "$(date -u "+%y-%m-%d %H:%M:%S") $m: observation $obsid (target $tgt, $nfr frames) over at $ended, runner told" \
+      "$([ $pending = 0 ] || echo "($pending frame(s) still unprocessed after 30 min)")"
+    mv "$m" "$m.done"
+  }
+  export -f one end
+  files=(); ends=()
+  for a in "$@"; do case "$a" in */end-*.txt) ends+=("$a") ;; *) files+=("$a") ;; esac; done
+  for m in "${ends[@]}"; do end "$m" & done
+  [ ${#files[@]} -gt 0 ] && printf "%s\n" "${files[@]}" | xargs -P ${FRAME_JOBS:-4} -I{} bash -c "one {}"
+  wait
+' trig-frame "${files[@]}" "${ends[@]}" >> log/frame.log 2>&1 < /dev/null &
