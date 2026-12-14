@@ -1,6 +1,6 @@
 #!/bin/sh
 # trig-gate ROOT - forced command of a telescope's key in ~/.ssh/authorized_keys:
-#   command="/storage/home/mates/asarina/trigrt/zeus/trig-gate /storage/home/mates/fram-orm/rt",no-pty,...
+#   command="/storage/home/mates/asarina/trigrt/zeus/trig-gate /storage/home/mates/proc/orm",no-pty,...
 # allows: rsync into ROOT (rrsync, writes only), trig-frame <raw paths> (in ROOT).
 R=$1
 B=$(dirname "$(readlink -f "$0")")

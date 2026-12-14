@@ -39,7 +39,7 @@ Apply (fix_dark): for each catalogued pixel of a frame of total exposure T,
   photometry, while the stacks leave them out.
 
 Usage:
-  asarina-rtspix -o rtspix-020-1x1-1062x1026.fits ~/fram-orm/images/2026*/darks/C0/*.fits
+  asarina-rtspix -o rtspix-020-1x1-1062x1026.fits ~/proc/orm/images/2026/2026*/darks/C0/*.fits
 """
 import argparse
 import os

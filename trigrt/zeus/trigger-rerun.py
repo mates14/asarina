@@ -50,8 +50,8 @@ from asarina.pipeline import kinseries as K  # noqa: E402
 # archive roots, ':'-separated, {Y} = the year (d: '/images/{Y}:/images/{Y}_local')
 ARCHIVE = {'D50': os.environ.get('RERUN_ARCHIVE_D50', '/storage/archive-images/D50/images/{Y}'),
            'SBT': os.environ.get('RERUN_ARCHIVE_SBT', '/storage/archive-images/BART/images/{Y}'),
-           # FRAM-ORM: rsynced from orm as images/<night>/<target>/C0, arch/ is a symlink tree in this layout
-           'FRAM-ORM': os.environ.get('RERUN_ARCHIVE_ORM', '/storage/home/mates/fram-orm/arch/{Y}')}
+           # FRAM-ORM: proc/orm/images is g's layout (<Y>/<night>/<target>/C0), images-by-cam a link tree in this one
+           'FRAM-ORM': os.environ.get('RERUN_ARCHIVE_ORM', '/storage/home/mates/proc/orm/images-by-cam/{Y}')}
 CAMS = {'D50': ('C0',), 'SBT': ('C1', 'C2'), 'FRAM-ORM': ('C0',)}
 WINDOW = 4 * 3600      # [s] after the first frame (the live runner looks at observations up to 4 h)
 MAX_EXP = 300.0        # [s] longest frame (FRAM's kinseries_max_exptime)
