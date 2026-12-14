@@ -103,7 +103,7 @@ _BOOL_KEYS  = frozenset({'sbt_window_patch', 'makak', 'refit_zpn', 'zpn_from_cam
                          'phdb_by_night', 'no_raw_update', 'wcs_guess_keep',
                          'phcat_noiraf', 'kinseries_frames', 'solve_hints_only'})
 _INT_KEYS   = frozenset({'sip', 'passes', 'dophot_idlimit', 'dophot_max_stars', 'dophot_workers',
-                         'db_min_idnum', 'phcat_back_size', 'min_idnum'})
+                         'db_min_idnum', 'phcat_back_size', 'min_idnum', 'solve_time'})
 _FLOAT_KEYS = frozenset({'pixel_scale', 'phcat_fwhm', 'phcat_aperture', 'dophot_maglim', 'dophot_enlarge',
                           'gain', 'readnoise', 'readnoise_adu', 'ape', 'default_fwhm', 'zp_r', 'db_max_fwhm',
                           'phqual_rs_max', 'kinseries_max_exptime'})

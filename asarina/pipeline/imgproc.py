@@ -525,6 +525,10 @@ def main():
                        help='pyrt-field-solve --hints-only: no blind solve when the header position '
                             'fails (an empty frame then fails in seconds, not minutes; config '
                             'solve_hints_only, the trigger real-time sites)')
+    solve.add_argument('--solve-time', type=int, metavar='SEC',
+                       help='pyrt-field-solve --time: solve-field CPU limit per attempt (pyrt default '
+                            '15; FRAM-ORM real time 5: a good frame solves in 4 s, an empty one fails '
+                            'in 20 s instead of 80)')
     solve.add_argument('--wcs-guess', metavar='DIR', dest='wcs_guess_dir',
                        help='Fixed camera: start from the last good solution kept in DIR, '
                             'turned by the sidereal angle, instead of pyrt-field-solve '
@@ -640,6 +644,7 @@ def main():
         smart_dark_calib=args.smart_dark,
         pixel_scale=args.pixel_scale,
         solve_hints_only=args.solve_hints_only,
+        solve_time=args.solve_time,
         phcat_fwhm=args.phcat_fwhm,
         phcat_back_size=args.phcat_back_size,
         phcat_aperture=args.phcat_aperture,
