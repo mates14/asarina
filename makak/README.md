@@ -162,10 +162,10 @@ nights 2021-05-31..2026-10-27, 5.2 TB, ~1.3 M frames) goes through
 ~22 s a frame, i.e. about six weeks). It does not restart by itself after a
 reboot of zeus: `makak-reprocess.sh start` again, it resumes.
 
-- ECSVs in `/storage/home/mates/phdb-makak` (by night), not in phdb and not in
+- ECSVs in `/storage/home/mates/proc/makak/reproc/phdb` (by night), not in phdb and not in
   the photometric database (`photdb = no`): those are D50 and SBT.
 - Queue, logs, nightly summaries, WCS guess and the sky map of the whole
-  archive in `/storage/home/mates/makak-reprocess`.
+  archive in `/storage/home/mates/proc/makak/reproc` (moved there 2026-12-15).
 - Darks (shutter closed) are `skipped dark`; imgproc only adds them to the
   night's dark statistics.
 - 2023-10..12 has no usable frames (the camera at ~58 C; the legacy code had
