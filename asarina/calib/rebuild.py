@@ -31,6 +31,7 @@ CONF = Path(__file__).with_name('cameras.ini')
 ZEUS = 'zeus'
 LOG = HOME / 'log' / 'calib-rebuild.log'
 RTS_MIN = 100          # fewer raw darks in a group: no RTS catalogue for it
+from asarina.calib.rtspix import TMIN as RTS_TMIN   # shortest dark rtspix uses [s]
 
 
 def log(msg):
@@ -73,7 +74,7 @@ def sync(c, year):
     inc = ['--include=/[0-9]*/']
     for sub in ('darks', 'skyflats', 'flats'):
         inc += [f'--include=/[0-9]*/{sub}/', f'--include=/[0-9]*/{sub}/{cam}/***']
-    return run(['rsync', '-a'] + inc + ['--exclude=*', src, f'{dst}/'])
+    return run(['rsync', '-a', '--timeout=600'] + inc + ['--exclude=*', src, f'{dst}/'])
 
 
 MASTER = re.compile(r'dark-(\d{3})-(\d+\.\d)-(\d+x\d+)-(\d+x\d+)\.fits$')
@@ -112,7 +113,9 @@ def raw_darks(c, year, chip):
     stats = mc.compute_stats_parallel(files, 'dark', n_workers=8)
     groups = defaultdict(list)
     for s in stats:
-        if s and s.get('camera_id') == chip and s.get('ccd_temp') is not None:
+        # rtspix uses only darks of >= TMIN s: spread only those over the year
+        if s and s.get('camera_id') == chip and s.get('ccd_temp') is not None \
+                and float(s.get('exptime') or 0) >= RTS_TMIN:
             t = 5 * round(float(s['ccd_temp']) / 5)
             groups[(f'{-t:03d}' if t <= 0 else f'p{t:02d}', s.get('binning') or '1x1',
                     f"{s['naxis1']}x{s['naxis2']}", s.get('readmode') or '')].append(s['file'])
