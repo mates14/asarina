@@ -135,6 +135,11 @@ def spread(files, n):
 def rtscats(c, year, d):
     ok = True
     for (t, b, s), fs in sorted(raw_darks(c, year, c['chip']).items()):
+        # only the working temperatures: those with a dark model of the same binning (odd
+        # temperatures have a few darks of one session; rtspix refuses those anyway)
+        if not list(d.glob(f'dark-{t}-model-{b}-*.fits')):
+            log(f"  RTS {t} {b} {s}: no dark model at this temperature, skipped ({len(fs)} darks)")
+            continue
         if len(fs) < RTS_MIN:
             log(f"  RTS {t} {b} {s}: only {len(fs)} darks, skipped")
             continue
