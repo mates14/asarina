@@ -482,15 +482,17 @@ class ImageProcessor:
 
     def find_rtspix(self, chip: str, temp: float, binx: int):
         """The RTS pixel catalogue (asarina-rtspix) of this chip, temperature and binning of
-        the observation year (no other year: the pixels come and go - one of 2026 on 2024
-        frames would set pixels that were not two-faced yet); loaded, or None.  Looks only
-        for rtspix-*.fits in calib_root/chip/year: never loads darks or flats.  The caller
-        also checks the frame's date against its DATE0..DATE1 (rtspix.covers)."""
+        the observation year, else of the year before (January, before the new year has its
+        own: the last one of the old year reaches into it); loaded, or None.  The pixels come
+        and go, so a catalogue is only good near its dates: the caller checks the frame's date
+        against its DATE0..DATE1 +- 30 d (rtspix.covers), which also keeps a later year's
+        catalogue off older frames.  Looks only for rtspix-*.fits in calib_root/chip/year:
+        never loads darks or flats."""
         rt = self._round_temperature(temp)
         key = (chip, rt, binx)
         if key not in self._rts_found:
             path = self.rts_cats.get(chip, {}).get(rt, {}).get(binx)
-            years = [self.observation_year] if self.observation_year else []
+            years = [self.observation_year, self.observation_year - 1] if self.observation_year else []
             for year in years if path is None and chip else []:
                 for f in sorted((self.calib_root / chip / str(year)).glob('rtspix-*.fits')):
                     try:

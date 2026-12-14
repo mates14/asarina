@@ -2,7 +2,7 @@
 """asarina-calib-rebuild: the monthly calibration rebuild of the active cameras (cameras.ini).
 
 On zeus (the master set ~/calib):
-  asarina-calib-rebuild [--year Y] [--only NAME ...]       build: sync, masters, dark models,
+  asarina-calib-rebuild [--year Y] [--only NAME ...]       build (Y: the previous month's year): sync, masters, dark models,
         RTS catalogues, post step -> ~/calib-new/<date>/<chip>/<Y>/ (nothing installed)
   asarina-calib-rebuild --install [--year Y] [--only ...]  put the newest build into
         ~/calib/<chip>/<Y>/ (the old one kept as <Y>.bak-<date>)
@@ -17,7 +17,8 @@ Per camera:
   3. asarina-darkmodel for every temperature/binning/size with >= 3 master exposures:
      dark-TTT-model-BxB-WxH.fits
   4. asarina-rtspix for every temperature/binning/size of the raw darks of the last 12 months
-     (this year and last, so January is not starved), at most rts_max evenly spread:
+     (to today, so the January run's one also covers the new year until February), at most
+     rts_max evenly spread:
      rtspix-TTT-BxB-WxH.fits
   5. post (cameras.ini), run in the build's <chip>/<Y>/
 """
@@ -99,10 +100,11 @@ def raw_darks(c, year, chip):
     """Raw darks of chip from the last 12 months, grouped by (temp, binning, size): their stats
     come from make_calib's cache (filled by the masters step for this year)."""
     from asarina.calib import make_calib as mc
-    since = (dt.date(int(year), 12, 31) if int(year) < dt.date.today().year else dt.date.today()) \
-        - dt.timedelta(days=365)
+    # always the 12 months up to today: the January run's catalogue (filed in the old year)
+    # then reaches the new year's first darks, and covers January frames until February
+    since = dt.date.today() - dt.timedelta(days=365)
     files = []
-    for y in (int(year) - 1, int(year)):
+    for y in range(since.year, dt.date.today().year + 1):
         if Path(c['archive'], str(y)).is_dir() or glob.glob(f"{c['archive']}/{y}[0-9]*"):
             files += mc.find_calibration_files(c['archive'], str(y), 'dark')
     files = [f for f in files if os.path.basename(f)[:8].isdigit()
@@ -148,7 +150,8 @@ def rtscats(c, year, d):
 
 def build(c, year, base):
     log(f"== {c['name']} ({c['chip']}) {year}")
-    if not sync(c, year):
+    # the RTS darks reach today: in January also the new year's
+    if not all(sync(c, str(y)) for y in sorted({int(year), dt.date.today().year})):
         return False
     if not run(['asarina-make-calib', '--year', year, '--archive', c['archive'],
                 '--camera', c['chip'], '--output', base]):
@@ -190,7 +193,10 @@ def pull(cams, host):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--year', default=str(dt.date.today().year))
+    ap.add_argument('--year', default=str((dt.date.today().replace(day=1) - dt.timedelta(days=1)).year),
+                    help='default: the year of the previous month - the run of January 2 completes '
+                         'the old year, the new one is first built on February 2 (until then the '
+                         'calibration falls back to the old year)')
     ap.add_argument('--only', nargs='*', help='cameras.ini sections (default: all)')
     ap.add_argument('--conf', help=f'camera table (default {CONF})')
     g = ap.add_mutually_exclusive_group()
