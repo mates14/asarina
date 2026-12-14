@@ -22,6 +22,7 @@ dependencies = [
 asarina-make-calib            = "asarina.calib.make_calib:main"
 asarina-darkmodel             = "asarina.calib.darkmodel:main"
 asarina-rtspix                = "asarina.calib.rtspix:main"
+asarina-calib-rebuild         = "asarina.calib.rebuild:main"
 asarina-image                 = "asarina.pipeline.image:main"
 asarina-watch                 = "asarina.pipeline.watch:main"
 asarina-imgproc               = "asarina.pipeline.imgproc:main"
@@ -47,5 +48,5 @@ where = ["."]
 include = ["asarina*"]
 
 [tool.setuptools.package-data]
-"asarina.calib"   = ["*.sh"]
+"asarina.calib"   = ["*.sh", "*.ini"]
 "asarina.observe" = ["bgnoise_model.pkl"]
