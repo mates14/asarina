@@ -37,6 +37,7 @@ class PhotometryPipeline:
                  smart_dark_calib: str = None,
                  # Astrometric solve
                  pixel_scale: float = None,
+                 solve_hints_only: bool = False,
                  # Output layout
                  phdb_date_fmt: str = "%y%m",
                  phdb_by_night: bool = False,
@@ -76,6 +77,7 @@ class PhotometryPipeline:
 
         self.smart_dark_calib = smart_dark_calib
         self.pixel_scale = pixel_scale
+        self.solve_hints_only = solve_hints_only
         self.phcat_fwhm = phcat_fwhm
         self.phcat_back_size = phcat_back_size
         self.phcat_aperture = phcat_aperture
@@ -352,6 +354,10 @@ class PhotometryPipeline:
         solve_cmd = ["pyrt-field-solve"]
         if scale is not None:
             solve_cmd += ["--scale", str(scale)]
+        if self.solve_hints_only:
+            # a frame that does not solve at its header position is empty (clouds, a
+            # closed dome): no blind solve, which takes minutes (trigger real time)
+            solve_cmd.append("--hints-only")
         if self.dophot_zpn_from_camera:
             # start the first dophot pass from the camera model anchored to the
             # astrometry.net stars, not from its TAN (off by px on a wide chip)

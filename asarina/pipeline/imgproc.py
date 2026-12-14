@@ -521,6 +521,10 @@ def main():
                             '(a fixed aperture with --phcat-aperture)')
     solve.add_argument('--pixel-scale', type=float, metavar='ARCSEC',
                        help='Pixel scale hint for pyrt-field-solve (arcsec/px)')
+    solve.add_argument('--solve-hints-only', action='store_true',
+                       help='pyrt-field-solve --hints-only: no blind solve when the header position '
+                            'fails (an empty frame then fails in seconds, not minutes; config '
+                            'solve_hints_only, the trigger real-time sites)')
     solve.add_argument('--wcs-guess', metavar='DIR', dest='wcs_guess_dir',
                        help='Fixed camera: start from the last good solution kept in DIR, '
                             'turned by the sidereal angle, instead of pyrt-field-solve '
@@ -635,6 +639,7 @@ def main():
         stat_dir=args.stat_dir,
         smart_dark_calib=args.smart_dark,
         pixel_scale=args.pixel_scale,
+        solve_hints_only=args.solve_hints_only,
         phcat_fwhm=args.phcat_fwhm,
         phcat_back_size=args.phcat_back_size,
         phcat_aperture=args.phcat_aperture,
