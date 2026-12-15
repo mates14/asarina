@@ -29,9 +29,11 @@ failed (the database was down, full, ...), and records how it went.
     asarina-reprocess retry --reason nodark --chip andor46 --nights 20160101-20171231
     asarina-reprocess reupload [--workers 4]
 
-Setup (~/.config/asarina/reprocess.ini):
+Setup (~/.config/asarina/reprocess-HOST.ini if there is one, else reprocess.ini):
 
     [reprocess]
+    host = hog              # the machine this setup is for: run, retry and reupload refuse
+                            # to work from another one (the home is shared, the state is not)
     state = /storage2/reprocess/state.sqlite
     logdir = /storage2/reprocess/log
     workers = 20
@@ -48,6 +50,12 @@ Setup (~/.config/asarina/reprocess.ini):
     until = 20261028                          # last night, default all but settle_days
 
 phdb_root, phdb_date_fmt and phdb_by_night go to the asarina configs.
+
+More machines on one archive set (hog, bis, ... sharing the home over NFS): each has its own
+setup (reprocess-HOST.ini, host = HOST), its state on its own local disk (SQLite over NFS is
+not safe), and archive sections no other machine has -- a whole archive, or other cameras
+(cameras =) -- so no frame is queued twice; a --skymap-dir is best kept to one machine.
+The photometric DB is reached as libpq is told (PGHOST=... in the service environment).
 """
 
 import argparse
@@ -69,6 +77,17 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 SETUP_FILE = '~/.config/asarina/reprocess.ini'
+
+
+def _host():
+    import socket
+    return socket.gethostname().split('.')[0]
+
+
+def default_setup():
+    """~/.config/asarina/reprocess-HOST.ini when there is one, else SETUP_FILE"""
+    own = os.path.expanduser(f'~/.config/asarina/reprocess-{_host()}.ini')
+    return own if os.path.exists(own) else SETUP_FILE
 
 # Directories under a CCD directory that hold no science frames
 NON_SCIENCE = {'darks', 'flats', 'masterdarks', 'masterflats'}
@@ -628,7 +647,8 @@ def reupload(setup, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0],
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--setup', default=SETUP_FILE, help=f'default {SETUP_FILE}')
+    parser.add_argument('--setup', default=None,
+                        help=f'default ~/.config/asarina/reprocess-HOST.ini, else {SETUP_FILE}')
     sub = parser.add_subparsers(dest='cmd', required=True)
     sub.add_parser('run', help='process the archives (the service)')
     for name, hlp in (('report', 'counts, failures, missing calibrations'),
@@ -656,10 +676,14 @@ def main():
     logging.basicConfig(level=logging.INFO, stream=sys.stderr,
                         format='%(asctime)s %(levelname)s: %(message)s')
     setup = configparser.ConfigParser(inline_comment_prefixes=('#',))
+    args.setup = args.setup or default_setup()
     if not setup.read(os.path.expanduser(args.setup)):
         sys.exit(f"cannot read {args.setup}")
     if 'reprocess' not in setup:
         setup['reprocess'] = {}
+    hosts = setup['reprocess'].get('host', '').replace(',', ' ').split()
+    if hosts and _host() not in hosts and args.cmd in ('run', 'retry', 'reupload'):
+        sys.exit(f"{args.setup} is the setup of {', '.join(hosts)}, not of {_host()}")
 
     if args.cmd == 'reupload':
         reupload(setup, args)
