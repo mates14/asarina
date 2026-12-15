@@ -1648,6 +1648,12 @@ def subtract_dark(flat_file: str, dark_file: str, output_file: str) -> bool:
             dark_data = image_hdu(dark_hdu).data.astype(np.float32)
             header = flat_image.header.copy()
 
+            # Both at the chip's reference bias level (asarina.calib.overscan)
+            from asarina.calib import overscan
+            flat_data, ovs = overscan.correct(flat_data, header)
+            if ovs is not None:
+                dark_data, _ = overscan.correct(dark_data, chip=overscan._chip(header))
+
             # Subtract dark only - mixflat.sh handles normalization
             corrected = flat_data - dark_data
 

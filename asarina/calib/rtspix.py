@@ -11,7 +11,8 @@ darks averaged to.  The difference is a rate (dark current), not an offset.
 Build (asarina-rtspix): from the raw darks of one camera, temperature and binning
 (a dark whose level is off the others' L(t) by more than LEVTOL ADU, a broken readout, left out),
   r_p = (D_p - median(D)) / t        each dark's rate relative to its own level, as
-                                     darkmodel's B (no overscan needed),
+                                     darkmodel's B (no overscan needed; the level checks
+                                     take the bias from the overscan where the chip has one),
   sessions: runs of darks with no gap > GAP s; a pixel keeps its state within one,
   m_sp = median of r_p over session s, its error from the scatter within the session,
   sessions whose level grows faster than the rest by more than GMAX ADU/s are left out
@@ -78,7 +79,11 @@ def _read(path, rows=None):
 
 
 def _level(path):
-    return float(np.median(_read(path)))
+    """A dark's level, at its chip's reference bias where the overscan tells it
+    (asarina.calib.overscan): the bias wander (SBT C1: 20 ADU) is no broken readout."""
+    from asarina.calib import overscan
+    d = _read(path)
+    return float(np.median(d)) + overscan.offset(d, fits.getheader(path))
 
 
 def otsu(v, mmin=3):

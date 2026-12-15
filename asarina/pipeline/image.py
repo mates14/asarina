@@ -643,6 +643,15 @@ class ImageProcessor:
                 with fits.open(flat_path) as flat_hdul:
                     flat_data = flat_hdul[0].data
 
+                # Bias level from the overscan (asarina.calib.overscan): a full frame of a chip
+                # with one is brought to the chip's reference level, and its dark with it (a
+                # dark of corrected darks is there already and stays; an older one follows its
+                # own overscan).  A window has no overscan: both stay as read.
+                from asarina.calib import overscan
+                data, ovs = overscan.correct(data, header, chip=chip)
+                if ovs is not None and np.ndim(dark_data) == 2:
+                    dark_data, _ = overscan.correct(dark_data, chip=chip)
+
                 # Crop calibration frames to match a windowed science frame
                 window = self._parse_ccdsec(header)
                 if window is None and data.shape != flat_data.shape:

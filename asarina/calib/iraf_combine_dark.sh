@@ -68,6 +68,9 @@ for f in "$@"; do
     echo "$f" >> "$tempdir/names.lst"
     i=$((i+1))
 done
+# The bias level from the overscan (chips listed in asarina/calib/overscan.py; others,
+# windows and other binnings are left as they are): the master is at the chip's reference
+python3 "$script_dir/overscan.py" "$tempdir"/in_*.fits
 cd "$tempdir"
 
 # Isolate IRAF state to avoid conflicts when running in parallel
