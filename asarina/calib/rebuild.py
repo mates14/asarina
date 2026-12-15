@@ -99,19 +99,31 @@ def darkmodels(d):
     return ok
 
 
+def rts_window(year, today=None):
+    """(first, last) night of the darks for the RTS catalogue filed under year.  The year being
+    built by the monthly run (or completed by the January one): the 12 months up to today, so
+    the January run's catalogue reaches the new year's first darks and covers January frames
+    until February.  A past year (an archive rebuilt later, FRAM-ORM 2021 in 2026): its own
+    darks - the catalogue covers only the dates of its darks, so today's would cover none of
+    the year's frames."""
+    today = today or dt.date.today()
+    y = int(year)
+    if today <= dt.date(y + 1, 1, 31):
+        return today - dt.timedelta(days=365), today
+    return dt.date(y, 1, 1), dt.date(y, 12, 31)
+
+
 def raw_darks(c, year, chip):
-    """Raw darks of chip from the last 12 months, grouped by (temp, binning, size): their stats
+    """Raw darks of chip in rts_window(year), grouped by (temp, binning, size): their stats
     come from make_calib's cache (filled by the masters step for this year)."""
     from asarina.calib import make_calib as mc
-    # always the 12 months up to today: the January run's catalogue (filed in the old year)
-    # then reaches the new year's first darks, and covers January frames until February
-    since = dt.date.today() - dt.timedelta(days=365)
+    since, until = rts_window(year)
     files = []
-    for y in range(since.year, dt.date.today().year + 1):
+    for y in range(since.year, until.year + 1):
         if Path(c['archive'], str(y)).is_dir() or glob.glob(f"{c['archive']}/{y}[0-9]*"):
             files += mc.find_calibration_files(c['archive'], str(y), 'dark')
     files = [f for f in files if os.path.basename(f)[:8].isdigit()
-             and dt.datetime.strptime(os.path.basename(f)[:8], '%Y%m%d').date() >= since]
+             and since <= dt.datetime.strptime(os.path.basename(f)[:8], '%Y%m%d').date() <= until]
     stats = mc.compute_stats_parallel(files, 'dark', n_workers=8)
     groups = defaultdict(list)
     for s in stats:
@@ -162,8 +174,9 @@ def rtscats(c, year, d):
 
 def build(c, year, base):
     log(f"== {c['name']} ({c['chip']}) {year}")
-    # the RTS darks reach today: in January also the new year's
-    if not all(sync(c, str(y)) for y in sorted({int(year), dt.date.today().year})):
+    # the masters' year and the years of the RTS darks (to today in January: the new year's)
+    since, until = rts_window(year)
+    if not all(sync(c, str(y)) for y in sorted({int(year)} | set(range(since.year, until.year + 1)))):
         return False
     if not run(['asarina-make-calib', '--year', year, '--archive', c['archive'],
                 '--camera', c['chip'], '--output', base]):
