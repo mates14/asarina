@@ -51,19 +51,18 @@ trap "rm -rf $tempdir" EXIT
 # Rice tile-compressed (.fitz: empty primary HDU + image in extension 1), which
 # IRAF cannot read. cfitsio's imcopy selects the image HDU and writes it as the
 # output primary; a primary HDU cannot be tile-compressed, so this decompresses.
-# .fitz keep the image in extension [1], plain .fits in the primary [0]; a .bz2
-# on top (old D50 archive) is decompressed by cfitsio on the fly.
+# Which HDU holds the image is read from the file, not guessed from its name (FRAM-ORM's
+# 2021 archive is Rice-compressed under .fits names): [1] for a compressed one, [0] for a
+# plain one (asarina/fitsimg.py); a .bz2 on top (old D50 archive) is decompressed by
+# cfitsio on the fly.
 # Sequential names avoid collisions between same-named frames from other nights.
 > "$tempdir/files.lst"
 > "$tempdir/names.lst"
+mapfile -t hdus < <(python3 "$script_dir/../fitsimg.py" "$@")
 i=0
 for f in "$@"; do
     out=$(printf "in_%05d.fits" "$i")
-    case "$f" in
-        *.fitz|*.fitz.bz2) sec="[1]" ;;
-        *)      sec="[0]" ;;
-    esac
-    imcopy "$f$sec" "$tempdir/$out"
+    imcopy "$f[${hdus[$i]:-0}]" "$tempdir/$out"
     echo "$out" >> "$tempdir/files.lst"
     echo "$f" >> "$tempdir/names.lst"
     i=$((i+1))

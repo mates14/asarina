@@ -88,8 +88,11 @@ def correct(data, header=None, chip=None):
 def correct_file(path):
     """Correct a FITS file in place (its image HDU); the offset, or None if left as is."""
     from astropy.io import fits
+    from asarina.fitsimg import image_index
     with fits.open(path, mode='update') as h:
-        i = 0 if h[0].data is not None else 1
+        i = image_index(h)
+        if h[i].header.get('NAXIS', 0) == 0 or spec(h[i].header, h[i].data.shape) is None:
+            return None         # no image, or not a frame of a chip with an overscan
         d, off = correct(h[i].data, h[i].header)
         if off is not None:
             for k in ('BZERO', 'BSCALE'):

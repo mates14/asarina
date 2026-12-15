@@ -169,8 +169,9 @@ def build(c, year, base):
                 '--camera', c['chip'], '--output', base]):
         return False
     d = base / c['chip'] / year
-    if not d.is_dir():
-        log(f"  no masters in {d}")
+    if not d.is_dir() or not list(d.glob('dark-*.fits')):
+        # make-calib exits 0 when every combine failed (ORM 2021: an empty directory)
+        log(f"  {c['name']}: FAILED: no master darks in {d}")
         return False
     ok = darkmodels(d) & rtscats(c, year, d)
     if c.get('post'):
@@ -185,6 +186,9 @@ def install(c, year):
         log(f"install {c['name']}: no build of {c['chip']}/{year}")
         return False
     src, dst = Path(builds[-1]), HOME / 'calib' / c['chip'] / year
+    if not list(src.glob('dark-*.fits')):
+        log(f"install {c['name']}: {src} has no master darks, not installed")
+        return False
     if dst.is_dir():
         bak = dst.with_name(f'{year}.bak-{dt.date.today():%Y%m%d}')
         if not bak.exists():

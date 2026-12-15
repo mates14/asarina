@@ -65,16 +65,24 @@ NSIG = 6.0        # apply: levels told apart by this many sigma of the ring
 
 # ---------------------------------------------------------------------------- build
 
+def _imghdr(path):
+    from asarina.fitsimg import getheader
+    return getheader(path)
+
+
 def _header(path):
-    h = fits.getheader(path)
+    from asarina.fitsimg import getheader
+    h = getheader(path)
     return dict(path=path, t=float(h['EXPTIME']), ctime=float(h.get('CTIME', 0)) + 1e-6 * float(h.get('USEC', 0)),
                 temp=h.get('CCD_TEMP'), shape=(h['NAXIS2'], h['NAXIS1']))
 
 
 def _read(path, rows=None):
+    from asarina.fitsimg import image_hdu
     with fits.open(path, memmap=True, do_not_scale_image_data=True) as f:
-        h = f[0].header
-        d = f[0].data if rows is None else f[0].data[rows]
+        im = image_hdu(f)       # the primary, or a tile-compressed file's extension
+        h = im.header
+        d = im.data if rows is None else im.data[rows]
         return d.astype(np.float32) * np.float32(h.get('BSCALE', 1)) + np.float32(h.get('BZERO', 0))
 
 
@@ -83,7 +91,8 @@ def _level(path):
     (asarina.calib.overscan): the bias wander (SBT C1: 20 ADU) is no broken readout."""
     from asarina.calib import overscan
     d = _read(path)
-    return float(np.median(d)) + overscan.offset(d, fits.getheader(path))
+    from asarina.fitsimg import getheader
+    return float(np.median(d)) + overscan.offset(d, getheader(path))
 
 
 def otsu(v, mmin=3):
@@ -258,7 +267,7 @@ SKIP_KEYS = {'SIMPLE', 'BITPIX', 'NAXIS', 'NAXIS1', 'NAXIS2', 'EXTEND', 'BZERO',
 
 def write(path, b):
     h = fits.Header()
-    h0 = fits.getheader(b['frames'][0]['path'])
+    h0 = _imghdr(b['frames'][0]['path'])
     for c in h0.cards:
         if c.keyword not in SKIP_KEYS and not c.keyword.startswith(('NAXIS', 'MOON', 'SCR', 'WEATHER', 'UPS', 'HIERARCH')):
             try:
@@ -271,8 +280,8 @@ def write(path, b):
     h['RTSNPIX'] = (len(b['rows']), 'RTS pixels')
     h['NDARKS'] = (len(b['frames']), 'darks read')
     h['NSESS'] = (len(b['sessions']), 'sessions used')
-    h['DATE0'] = (fits.getheader(b['frames'][0]['path']).get('DATE-OBS', '')[:10], 'first dark')
-    h['DATE1'] = (fits.getheader(b['frames'][-1]['path']).get('DATE-OBS', '')[:10], 'last dark')
+    h['DATE0'] = (_imghdr(b['frames'][0]['path']).get('DATE-OBS', '')[:10], 'first dark')
+    h['DATE1'] = (_imghdr(b['frames'][-1]['path']).get('DATE-OBS', '')[:10], 'last dark')
     for k in ('sep', 'sepn', 'tmin', 'gap', 'gmax', 'esc'):
         h[k.upper()[:8]] = b[k]
     n = len(b['rows'])

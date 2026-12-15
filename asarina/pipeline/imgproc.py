@@ -602,8 +602,10 @@ def main():
     logger.info(f"took 0.0s (start): {raw_path.name}")
 
     # Read what we need from the raw header before anyone touches it
+    from asarina.fitsimg import image_hdu, image_index, plain_copy
     with fits.open(str(raw_path)) as hdul:
-        raw_header = hdul[0].header.copy()
+        raw_header = image_hdu(hdul).header.copy()     # a tile-compressed frame: extension 1
+        compressed = image_index(hdul) != 0
         ctime    = raw_header.get('CTIME')
         chip_id  = get_camera_id(raw_header)           # physical: andor46, mi6166, …
         ccd_name = raw_header.get('CCD_NAME', chip_id) # RTS2 name: C0, C1, …
@@ -682,6 +684,13 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix='imgproc.') as _tmpdir:
         temp_dir = Path(_tmpdir)
+        archive_raw = raw_path      # the frame as archived (kinseries jobs point to it)
+
+        # A tile-compressed frame (FRAM-ORM 2021: Rice under a .fits name): everything
+        # below reads the primary HDU, so it works on a plain copy; the archive keeps no WCS
+        if compressed:
+            raw_path = Path(plain_copy(str(raw_path), str(temp_dir / raw_path.name)))
+            logger.info(f"{archive_raw.name}: tile-compressed, calibrating a plain copy")
 
         # 0. Patch windowing keywords if absent (SBT windowed frames only)
         if args.sbt_window_patch:
@@ -694,8 +703,8 @@ def main():
                 logger.debug("sbt-window-patch: LTV1/2 already present, skipping")
             elif naxis1 == naxis2 and naxis1 in KNOWN_WINDOW_SIZES:
                 kw = compute_keywords(naxis1, chip_w=4144, chip_h=4127, shift=0)
-                if args.no_raw_update:
-                    # read-only archive: patch a copy, calibrate that
+                if args.no_raw_update and not compressed:
+                    # read-only archive: patch a copy, calibrate that (a compressed frame is one already)
                     shutil.copyfile(str(raw_path), str(temp_dir / raw_path.name))
                     raw_path = temp_dir / raw_path.name
                 with fits.open(str(raw_path), mode='update') as hdul:
@@ -826,7 +835,7 @@ def main():
                 # the frame as pyrt-dophot left it (dft.fits: its refitted WCS, the one in the
                 # ECSV); the solver's plain TAN of df.fits puts report cutouts off by pixels
                 dft = temp_dir / fits_file.replace('df.fits', 'dft.fits')
-                job = queue_job(args.kinseries_dir, raw_header, raw_path, ecsv_path,
+                job = queue_job(args.kinseries_dir, raw_header, archive_raw, ecsv_path,
                                 calibrated=dft if dft.exists() else calibrated, frames=args.kinseries_frames,
                                 max_exptime=args.kinseries_max_exptime)
                 if job:
