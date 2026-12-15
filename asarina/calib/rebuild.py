@@ -61,6 +61,7 @@ def cameras(conf=None):
         c['name'] = name
         c['archive'] = os.path.expanduser(c['archive'])
         c['rts_max'] = int(c.get('rts_max', 5000))
+        c['rts_tmin'] = float(c.get('rts_tmin', RTS_TMIN))
         out[name] = c
     return out
 
@@ -113,9 +114,9 @@ def raw_darks(c, year, chip):
     stats = mc.compute_stats_parallel(files, 'dark', n_workers=8)
     groups = defaultdict(list)
     for s in stats:
-        # rtspix uses only darks of >= TMIN s: spread only those over the year
+        # rtspix uses only darks of >= rts_tmin s: spread only those over the year
         if s and s.get('camera_id') == chip and s.get('ccd_temp') is not None \
-                and float(s.get('exptime') or 0) >= RTS_TMIN:
+                and float(s.get('exptime') or 0) >= c['rts_tmin']:
             t = 5 * round(float(s['ccd_temp']) / 5)
             groups[(f'{-t:03d}' if t <= 0 else f'p{t:02d}', s.get('binning') or '1x1',
                     f"{s['naxis1']}x{s['naxis2']}", s.get('readmode') or '')].append(s['file'])
@@ -151,8 +152,8 @@ def rtscats(c, year, d):
         lst.write_text('\n'.join(fs) + '\n')
         log(f"  RTS {t} {b} {s}: {len(fs)} darks")
         ok &= run([sys.executable, '-c', 'import sys; from asarina.calib.rtspix import main; '
-                   'main(sys.argv[1:4] + open(sys.argv[4]).read().split())',
-                   '--nproc=8', '-o', f'rtspix-{t}-{b}-{s}.fits', str(lst)], cwd=d)
+                   'main(sys.argv[1:-1] + open(sys.argv[-1]).read().split())',
+                   '--nproc=8', f"--tmin={c['rts_tmin']:g}", '-o', f'rtspix-{t}-{b}-{s}.fits', str(lst)], cwd=d)
     return ok
 
 
