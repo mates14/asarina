@@ -15,6 +15,7 @@ from astropy.io import fits
 import scipy.stats as stats
 
 from pyrt.utils.chip_id import load_chip_id
+from asarina.fitsimg import image_hdu
 
 from asarina.pipeline.patch_window import compute_keywords, KNOWN_WINDOW_SIZES
 
@@ -152,7 +153,7 @@ class ImageProcessor:
         """Extract observation year from DATE-OBS keyword."""
         try:
             with fits.open(filepath) as hdul:
-                date_obs = hdul[0].header.get('DATE-OBS')
+                date_obs = image_hdu(hdul).header.get('DATE-OBS')
                 if date_obs:
                     # Handle various DATE-OBS formats (YYYY-MM-DD, YYYY-MM-DDTHH:MM:SS, etc.)
                     year_str = date_obs.split('-')[0]
@@ -165,7 +166,7 @@ class ImageProcessor:
         """Extract CCD_NAME from header."""
         try:
             with fits.open(filepath) as hdul:
-                ccd_name = hdul[0].header.get('CCD_NAME')
+                ccd_name = image_hdu(hdul).header.get('CCD_NAME')
                 if ccd_name:
                     return ccd_name.strip()
         except Exception as e:
@@ -262,7 +263,7 @@ class ImageProcessor:
                 
             try:
                 with fits.open(filepath) as hdul:
-                    header = hdul[0].header
+                    header = image_hdu(hdul).header
                     chip = load_chip_id(header)
                     
                     try:
@@ -355,7 +356,7 @@ class ImageProcessor:
             if self.chip_id is None:
                 try:
                     with fits.open(file_paths[0]) as hdul:
-                        self.chip_id = load_chip_id(hdul[0].header)
+                        self.chip_id = load_chip_id(image_hdu(hdul).header)
                         if self.chip_id == 'unknown':
                             self.chip_id = None
                         else:
@@ -586,8 +587,9 @@ class ImageProcessor:
         """
         try:
             with fits.open(obj_path) as hdul:
-                header = hdul[0].header
-                data = hdul[0].data
+                # the primary, or a tile-compressed frame's extension (FRAM-ORM 2021)
+                header = image_hdu(hdul).header
+                data = image_hdu(hdul).data
 
                 # Extract metadata
                 chip = load_chip_id(header)
