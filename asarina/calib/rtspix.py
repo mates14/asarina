@@ -133,7 +133,21 @@ def _block(args):
     return y0, med, err
 
 
-def build(paths, tmin=TMIN, gap=GAP, nmin=NMIN, gmax=GMAX, sep=SEP, sepn=SEPN, rows=32, nproc=4, log=print):
+def _drift(ct, res, ok, days):
+    """The slow drift of the dark level (SBT: the bias follows the season, ~60 ADU over the year):
+    the median residual of the good darks within +-days of each one; 0 without days."""
+    if not days:
+        return np.zeros(len(res))
+    w = days * 86400.0
+    out = np.zeros(len(res))
+    for i in range(len(res)):
+        sel = ok & (np.abs(ct - ct[i]) < w)
+        out[i] = np.median(res[sel]) if sel.any() else 0.0
+    return out
+
+
+def build(paths, tmin=TMIN, gap=GAP, nmin=NMIN, gmax=GMAX, sep=SEP, sepn=SEPN, rows=32, nproc=4, log=print,
+          drift=None):
     with Pool(nproc) as p:
         frames = p.map(_header, paths, chunksize=32)
     temps = [f['temp'] for f in frames if f['temp'] is not None]
@@ -151,12 +165,17 @@ def build(paths, tmin=TMIN, gap=GAP, nmin=NMIN, gmax=GMAX, sep=SEP, sepn=SEPN, r
         f['level'] = l
     # broken readouts (FRAM-ORM 2026-08..11: bias down to ~340 or up to ~1300, no dark signal):
     # a dark whose level is far from the others' L(t) goes, before the sessions are made
+    # drift (days): measured against the darks around it in time instead of the whole set
     t = np.array([f['t'] for f in frames]); L = np.array(lv)
+    ct = np.array([f['ctime'] for f in frames], float)
     ok = np.ones(len(t), bool)
     for _ in range(3):
         M1, M0 = np.polyfit(t[ok], L[ok], 1)
         res = L - M0 - M1 * t
+        res = res - _drift(ct, res, ok, drift)
         ok = (res > -LEVTOL) & (res < LEVTOL + gmax * t)
+    if drift:
+        log(f"rtspix: level drift taken out over +-{drift:g} days")
     if (~ok).any():
         log(f"rtspix: {(~ok).sum()} darks with a broken level (L(t) {M0:.1f} + {M1:.4f} t, "
             f"outside -{LEVTOL:g}..+{LEVTOL:g}+{gmax:g} t ADU) left out")
@@ -172,10 +191,12 @@ def build(paths, tmin=TMIN, gap=GAP, nmin=NMIN, gmax=GMAX, sep=SEP, sepn=SEPN, r
     sess = [s for s in sess if len(s) >= nmin]
     # light-struck sessions: level growth above the typical
     t = np.array([f['t'] for f in frames]); L = np.array(lv)
+    ct = np.array([f['ctime'] for f in frames], float)
     ok = np.ones(len(t), bool)
     for _ in range(3):
         M1, M0 = np.polyfit(t[ok], L[ok], 1)
-        ex = (L - M0 - M1 * t) / t
+        r = L - M0 - M1 * t
+        ex = (r - _drift(ct, r, ok, drift)) / t
         ok = np.abs(ex - np.median(ex[ok])) < 3 * 1.4826 * np.median(np.abs(ex[ok] - np.median(ex[ok]))) + 0.05
     sx = np.array([np.median(ex[s]) for s in sess])
     lit = sx - np.median(sx) > gmax
@@ -413,9 +434,11 @@ def main(argv=None):
     ap.add_argument('--gmax', type=float, default=GMAX, help=f'[ADU/s] light-struck session cut ({GMAX})')
     ap.add_argument('--sep', type=float, default=SEP); ap.add_argument('--sepn', type=float, default=SEPN)
     ap.add_argument('--nproc', type=int, default=4)
+    ap.add_argument('--drift', type=float, metavar='DAYS',
+                    help='dark level drifts (SBT bias, seasonal): check each dark against those within DAYS')
     args = ap.parse_args(argv)
     t0 = time.time()
-    b = build(args.darks, tmin=args.tmin, gap=args.gap, gmax=args.gmax, sep=args.sep, sepn=args.sepn,
+    b = build(args.darks, tmin=args.tmin, gap=args.gap, gmax=args.gmax, sep=args.sep, sepn=args.sepn, drift=args.drift,
               nproc=args.nproc)
     write(args.output, b)
     print(f"rtspix: wrote {args.output} ({time.time() - t0:.0f} s)")

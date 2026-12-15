@@ -62,6 +62,7 @@ def cameras(conf=None):
         c['archive'] = os.path.expanduser(c['archive'])
         c['rts_max'] = int(c.get('rts_max', 5000))
         c['rts_tmin'] = float(c.get('rts_tmin', RTS_TMIN))
+        c['rts_drift'] = float(c['rts_drift']) if c.get('rts_drift') else None
         out[name] = c
     return out
 
@@ -153,7 +154,9 @@ def rtscats(c, year, d):
         log(f"  RTS {t} {b} {s}: {len(fs)} darks")
         ok &= run([sys.executable, '-c', 'import sys; from asarina.calib.rtspix import main; '
                    'main(sys.argv[1:-1] + open(sys.argv[-1]).read().split())',
-                   '--nproc=8', f"--tmin={c['rts_tmin']:g}", '-o', f'rtspix-{t}-{b}-{s}.fits', str(lst)], cwd=d)
+                   '--nproc=8', f"--tmin={c['rts_tmin']:g}"]
+                  + ([f"--drift={c['rts_drift']:g}"] if c['rts_drift'] else [])
+                  + ['-o', f'rtspix-{t}-{b}-{s}.fits', str(lst)], cwd=d)
     return ok
 
 
