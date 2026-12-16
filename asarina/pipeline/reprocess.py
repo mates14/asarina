@@ -36,7 +36,8 @@ Setup (~/.config/asarina/reprocess-HOST.ini if there is one, else reprocess.ini)
                             # to work from another one (the home is shared, the state is not)
     state = /storage2/reprocess/state.sqlite
     logdir = /storage2/reprocess/log
-    workers = 20
+    workers = 20            # frames at a time, when there is no hosts =
+    hosts = hog:12, bis:16  # frames at a time per machine: the others over ssh
     timeout = 1800          # s per frame
     nice = 10
     settle_days = 2         # leave the latest nights to real time
@@ -48,14 +49,23 @@ Setup (~/.config/asarina/reprocess-HOST.ini if there is one, else reprocess.ini)
     cameras = C0                              # CCD directories, default all
     args = --sbt-window-patch                 # more imgproc options
     until = 20261028                          # last night, default all but settle_days
+    hosts = hog                               # only these machines take its frames
 
 phdb_root, phdb_date_fmt and phdb_by_night go to the asarina configs.
 
-More machines on one archive set (hog, bis, ... sharing the home over NFS): each has its own
-setup (reprocess-HOST.ini, host = HOST), its state on its own local disk (SQLite over NFS is
-not safe), and archive sections no other machine has -- a whole archive, or other cameras
-(cameras =) -- so no frame is queued twice; a --skymap-dir is best kept to one machine.
-The photometric DB is reached as libpq is told (PGHOST=... in the service environment).
+More machines (hog, bis, ... sharing the home over NFS): one coordinator - this service, on
+the machine of host = - keeps the queue, the state and the photometric DB step, and starts
+asarina-imgproc on the others over ssh (hosts =).  Everything a frame needs and makes goes
+through the shared filesystems (archive, ~/calib, configs, ~/phdb); only the exit code and
+the log come back.  So:
+  - the ssh login must work without an agent or a password (BatchMode), the service's way;
+  - every path imgproc is given must be the same on all the machines that take the archive:
+    a --skymap-dir on a local disk restricts the archive to its machine (hosts = hog);
+  - a remote frame runs under timeout(1) there, and a stop kills it there too; if the
+    coordinator dies without a stop, remote frames run to their end or to the timeout;
+  - a machine that cannot be reached (ssh exits 255) gets no frames for 5 minutes, and its
+    frames go back to the queue;
+  - each frame records the machine that processed it (frames.host).
 """
 
 import argparse
@@ -64,6 +74,7 @@ import logging
 import os
 import shlex
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -80,7 +91,6 @@ SETUP_FILE = '~/.config/asarina/reprocess.ini'
 
 
 def _host():
-    import socket
     return socket.gethostname().split('.')[0]
 
 
@@ -105,9 +115,17 @@ CREATE TABLE IF NOT EXISTS frames (
     status TEXT, reason TEXT, detail TEXT,
     chip TEXT, imagetyp TEXT, filter TEXT, exptime REAL, temp REAL, binx INTEGER,
     ecsv TEXT, db TEXT, tries INTEGER DEFAULT 0,
-    started REAL, finished REAL, seconds REAL, version TEXT);
+    started REAL, finished REAL, seconds REAL, version TEXT, host TEXT);
 CREATE INDEX IF NOT EXISTS frames_queue ON frames (archive, status, night, name);
 """
+
+SSH = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', '-o', 'ServerAliveInterval=30',
+       '-o', 'ServerAliveCountMax=4', '-o', 'ControlMaster=auto', '-o', 'ControlPersist=10m',
+       # not in the home: a socket cannot live on NFS
+       '-o', f'ControlPath=/tmp/asarina-reprocess-{os.getuid()}-%C']
+SSH_DOWN = 255          # ssh's own failure (the machine is unreachable, the login refused)
+PAUSE = 300             # s without frames for a machine ssh could not reach
+NFS_SETTLE = 90         # s to wait for an ECSV written on another machine to show up here
 
 
 def failure_class(reason):
@@ -143,6 +161,7 @@ class Archive:
         cams = section.get('cameras', '').replace(',', ' ').split()
         self.cameras = set(cams) or None
         self.args = shlex.split(section.get('args', ''))
+        self.hosts = set(section.get('hosts', '').replace(',', ' ').split()) or None
         self.until = section.get('until')   # YYYYMMDD: no later night (it is left to real time)
         self.cfg = None     # asarina config [DEFAULT], for the phdb layout
         self.makak = False  # Makak: darks in the frame stream (shutter closed)
@@ -200,6 +219,10 @@ class State:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path, timeout=120)
         self.db.executescript(SCHEMA)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(frames)")}
+        if 'host' not in cols:      # a state from before the ssh dispatch
+            self.db.execute("ALTER TABLE frames ADD COLUMN host TEXT")
+            self.db.commit()
 
     def execute(self, sql, args=()):
         cur = self.db.execute(sql, args)
@@ -219,12 +242,38 @@ def _read_header(path):
                    temp=h.get('CCD_TEMP'), binx=h.get('BINX', 1))
 
 
+class Host:
+    """A machine that processes frames: this one, or another over ssh"""
+    def __init__(self, name, slots):
+        self.name = name
+        self.slots = slots
+        self.remote = name not in ('', 'localhost', _host())
+        self.running = 0
+        self.paused_until = 0.0
+
+    def free(self):
+        return self.running < self.slots and time.time() >= self.paused_until
+
+    def ssh(self, command):
+        return SSH + [self.name, command]
+
+
+def parse_hosts(text, default_slots):
+    """'hog:12, bis:16' -> [Host]; empty: this machine with default_slots"""
+    hosts = []
+    for item in text.replace(',', ' ').split():
+        name, _, n = item.partition(':')
+        hosts.append(Host(name, int(n) if n else default_slots))
+    return hosts or [Host(_host(), default_slots)]
+
+
 class Reprocessor:
     def __init__(self, setup, archives):
         r = setup['reprocess']
         self.state = State(os.path.expanduser(r.get('state', '~/reprocess/state.sqlite')))
         self.logdir = Path(os.path.expanduser(r.get('logdir', '~/reprocess/log')))
         self.workers = r.getint('workers', max(1, (os.cpu_count() or 2) - 2))
+        self.hosts = parse_hosts(r.get('hosts', ''), self.workers)
         self.timeout = r.getfloat('timeout', 1800)
         self.nice = r.getint('nice', 10)
         self.settle_days = r.getint('settle_days', 2)
@@ -233,7 +282,7 @@ class Reprocessor:
         self.pipelines = {a.name: a.pipeline() for a in archives}
         self.version = _code_version()
         self.stopping = False
-        self.children = {}          # path -> Popen
+        self.children = {}          # path -> (Popen, Host, remote process group or None)
         self.lock = threading.Lock()
         self.local = threading.local()
         self.night_lists = {}
@@ -329,9 +378,56 @@ class Reprocessor:
         stem = Path(path).name.replace('-RA.fits', '').replace('.fits', '')
         return list(Path(found).parent.glob(f"{stem}*.ecsv"))
 
-    def process(self, a, path):
+    def _env(self):
+        # One frame per core: numpy's BLAS must not start a thread per core in
+        # each of them (load 78 on hog's 24 cores with 16 workers).
+        return dict(TERM=os.environ.get('TERM', 'xterm'), DISPLAY='', LANG='C',
+                    OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
+
+    def _kill(self, proc, host, pgid, sig):
+        """Signal the frame's process group: here, or on its machine"""
+        if pgid is None:
+            try:
+                os.killpg(proc.pid, sig)
+            except ProcessLookupError:
+                pass
+            return
+        subprocess.run(host.ssh(f'kill -{sig.name.removeprefix("SIG")} -- -{pgid} 2>/dev/null'),
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+
+    def _find_ecsv(self, a, path, host):
+        ecsvs = self._old_ecsvs(a, path)
+        # written on another machine: this one's NFS cache may not list it yet
+        t = time.time()
+        while not ecsvs and host.remote and time.time() - t < NFS_SETTLE:
+            time.sleep(5)
+            ecsvs = self._old_ecsvs(a, path)
+        return ecsvs
+
+    def check_hosts(self):
+        """Leave out the machines that cannot run frames (no login, no imgproc, no archive)"""
+        for h in [h for h in self.hosts if h.remote]:
+            roots = sorted({str(a.root) for a in self.archives if not a.hosts or h.name in a.hosts})
+            test = ' && '.join(['command -v asarina-imgproc >/dev/null']
+                               + [f'test -d {shlex.quote(r)}' for r in roots])
+            try:
+                r = subprocess.run(h.ssh(test), stdin=subprocess.DEVNULL, capture_output=True,
+                                   text=True, timeout=120)
+                ok, why = r.returncode == 0, (r.stderr.strip() or f"exit {r.returncode}")
+            except subprocess.TimeoutExpired:
+                ok, why = False, 'no answer'
+            if ok:
+                logger.info(f"{h.name}: {h.slots} frames at a time over ssh")
+            else:
+                logger.error(f"{h.name}: left out ({test}: {why[-300:]})")
+                self.hosts.remove(h)
+        if not self.hosts:
+            sys.exit("no machine to process frames on")
+
+    def process(self, a, path, host=None):
+        host = host or self.hosts[0]
         t0 = time.time()
-        res = dict(status='failed', reason=None, detail=None, ecsv=None, db=None)
+        res = dict(status='failed', reason=None, detail=None, ecsv=None, db=None, host=host.name)
         try:
             header, info = _read_header(path)
         except Exception as e:
@@ -350,25 +446,54 @@ class Reprocessor:
         if a.config:
             cmd += ['--config', a.config]
         cmd += a.args + [path]
-        # One frame per core: numpy's BLAS must not start a thread per core in
-        # each of them (load 78 on hog's 24 cores with 16 workers).
-        env = dict(os.environ, TERM=os.environ.get('TERM', 'xterm'), DISPLAY='', LANG='C',
-                   OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
-        env.pop('RTS2_STAT_DIR', None)
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, env=env, start_new_session=True)
+        pgid = None
+        if host.remote:
+            # the remote shell reports its pid, which timeout(1) keeps (exec) and makes the
+            # process group of the frame: a stop or a timeout here kills that group there
+            env = ' '.join(f'{k}={shlex.quote(v)}' for k, v in self._env().items())
+            remote = (f'echo "@@PGID $$"; exec timeout -k 60 {self.timeout:.0f} '
+                      f'env -u RTS2_STAT_DIR {env} {shlex.join(cmd)}')
+            proc = subprocess.Popen(host.ssh(remote), stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                    start_new_session=True)
+            first = proc.stdout.readline()
+            if first.startswith('@@PGID '):
+                pgid = int(first.split()[1])
+                first = ''
+        else:
+            env = dict(os.environ, **self._env())
+            env.pop('RTS2_STAT_DIR', None)
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, env=env,
+                                    start_new_session=True)
+            first = ''
         with self.lock:
-            self.children[path] = proc
+            self.children[path] = (proc, host, pgid)
+            stopping = self.stopping
+        if stopping:            # the stop came while the frame was starting
+            self._kill(proc, host, pgid, signal.SIGTERM)
         try:
-            out, _ = proc.communicate(timeout=self.timeout)
+            # a remote frame ends by its own timeout(1); this is the backstop
+            out, _ = proc.communicate(timeout=self.timeout + (180 if host.remote else 0))
         except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
+            self._kill(proc, host, pgid, signal.SIGKILL)
+            if host.remote:
+                proc.kill()
             out, _ = proc.communicate()
             res.update(reason='timeout', detail=f"killed after {self.timeout:.0f}s")
         finally:
             with self.lock:
                 self.children.pop(path, None)
+        out = first + (out or '')
 
+        if host.remote and res['reason'] is None and proc.returncode == SSH_DOWN:
+            host.paused_until = time.time() + PAUSE
+            logger.warning(f"{host.name}: ssh failed ({out.strip()[-200:]}), "
+                           f"no frames for {PAUSE} s")
+            res.update(status='pending')
+            return res, info, out
+        if host.remote and res['reason'] is None and proc.returncode in (124, 137):
+            res.update(reason='timeout', detail=f"killed after {self.timeout:.0f}s on {host.name}")
         # Stopped by us (imgproc exits 1 on SIGTERM): back to the queue.  A
         # genuine failure that ends during a stop is merely retried.
         if self.stopping and res['reason'] is None and proc.returncode != 0:
@@ -377,7 +502,7 @@ class Reprocessor:
         if res['reason'] is None:
             from asarina.pipeline.imgproc import EXIT_CODES
             reasons = {v: k for k, v in EXIT_CODES.items()}
-            ecsvs = self._old_ecsvs(a, path)
+            ecsvs = self._find_ecsv(a, path, host) if proc.returncode == 0 else []
             if proc.returncode == 0 and ecsvs:
                 res.update(status='done', reason=None, ecsv=str(ecsvs[0]))
             elif proc.returncode == 0 and a.makak and float(header.get('SLITPOSX', 1.0)) < 0.5:
@@ -409,71 +534,81 @@ class Reprocessor:
             return
         s.execute("UPDATE frames SET status=?, reason=?, detail=?, ecsv=?, db=?, "
                   "chip=?, imagetyp=?, filter=?, exptime=?, temp=?, binx=?, "
-                  "finished=?, seconds=?, version=?, tries=tries+1 WHERE path=?",
+                  "finished=?, seconds=?, version=?, host=?, tries=tries+1 WHERE path=?",
                   (res['status'], res['reason'], res['detail'], res['ecsv'], res['db'],
                    info.get('chip'), info.get('imagetyp'), info.get('filter'),
                    info.get('exptime'), info.get('temp'), info.get('binx'),
-                   time.time(), res.get('seconds'), self.version, path))
+                   time.time(), res.get('seconds'), self.version, res.get('host'), path))
         night = s.query("SELECT night FROM frames WHERE path=?", (path,))[0][0]
         log = self.logdir / a.name / f"{night}.log"
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, 'a') as f:
             f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {os.path.basename(path)} "
                     f"{res['status']} {res['reason'] or ''} {res.get('seconds', 0):.0f}s "
-                    f"db={res['db']}\n")
+                    f"db={res['db']} on {res.get('host')}\n")
             if res['status'] == 'failed' and out:
                 f.write(''.join(f"    {ln}\n" for ln in out.rstrip().splitlines()))
         logger.info(f"{a.name} {os.path.basename(path)}: {res['status']} "
-                    f"{res['reason'] or ''} ({res.get('seconds', 0):.0f}s)")
+                    f"{res['reason'] or ''} ({res.get('seconds', 0):.0f}s, {res.get('host')})")
 
     def run(self):
         def stop(*_):
             logger.info("stopping: killing running frames, they stay in the queue")
-            self.stopping = True
             with self.lock:
-                for proc in self.children.values():
-                    try:
-                        os.killpg(proc.pid, signal.SIGTERM)
-                    except ProcessLookupError:
-                        pass
+                self.stopping = True
+                children = list(self.children.values())
+            # remote kills take an ssh each: not in the signal handler's thread
+            threading.Thread(target=lambda: [self._kill(p, h, g, signal.SIGTERM)
+                                             for p, h, g in children], daemon=True).start()
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
 
         n = self.state.execute("UPDATE frames SET status='pending' WHERE status='running'").rowcount
         if n:
             logger.info(f"{n} frames interrupted last time, back in the queue")
-        logger.info(f"{self.workers} workers, {self.version}")
+        self.check_hosts()
+        logger.info(f"{', '.join(f'{h.name}:{h.slots}' for h in self.hosts)}, {self.version}")
 
-        running = {}            # future -> (archive, path)
+        running = {}            # future -> (archive, path, host)
         turn = 0
-        with ThreadPoolExecutor(self.workers) as pool:
+        with ThreadPoolExecutor(sum(h.slots for h in self.hosts)) as pool:
             while not (self.stopping and not running):
                 self._refresh_nights()
-                idle = 0
-                while not self.stopping and len(running) < self.workers and idle < len(self.archives):
-                    a = self.archives[turn % len(self.archives)]
-                    turn += 1
-                    path = self._next_frame(a, {p for _, p in running.values()})
-                    if path is None:
-                        idle += 1
-                        continue
+                for h in self.hosts:
+                    takes = [a for a in self.archives if not a.hosts or h.name in a.hosts]
                     idle = 0
-                    self.state.execute("UPDATE frames SET status='running', started=? WHERE path=?",
-                                       (time.time(), path))
-                    running[pool.submit(self.process, a, path)] = (a, path)
+                    while not self.stopping and h.free() and takes and idle < len(takes):
+                        a = takes[turn % len(takes)]
+                        turn += 1
+                        path = self._next_frame(a, {p for _, p, _ in running.values()})
+                        if path is None:
+                            idle += 1
+                            continue
+                        idle = 0
+                        self.state.execute("UPDATE frames SET status='running', started=? "
+                                           "WHERE path=?", (time.time(), path))
+                        h.running += 1
+                        running[pool.submit(self.process, a, path, h)] = (a, path, h)
                 if not running:
                     if self.stopping:
                         break
-                    logger.info("nothing to do, next look in an hour")
-                    self.nights_listed = 0
-                    for _ in range(3600):
+                    paused = [h.paused_until for h in self.hosts if h.paused_until > time.time()]
+                    if paused:      # the frames wait for a machine, not for new nights
+                        wait_s = int(min(paused) - time.time()) + 1
+                        logger.info(f"all machines with work paused, next look in {wait_s} s")
+                    else:
+                        wait_s = 3600
+                        logger.info("nothing to do, next look in an hour")
+                        self.nights_listed = 0
+                    for _ in range(wait_s):
                         if self.stopping:
                             break
                         time.sleep(1)
                     continue
                 done, _ = wait(running, timeout=60, return_when=FIRST_COMPLETED)
                 for fut in done:
-                    a, path = running.pop(fut)
+                    a, path, h = running.pop(fut)
+                    h.running -= 1
                     try:
                         self._record(a, path, *fut.result())
                     except Exception as e:
