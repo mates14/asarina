@@ -29,7 +29,7 @@ skipped, the newest data are what matters.  After a step, the flare search
 
 Layout of <dir> (config key kinseries_dir, e.g. /home/mates/kinseries):
   spool/<stem>.json                 jobs from imgproc
-  obs/<YYYYMMDD>-<obsid>-<filter>/  one per observation:
+  obs/<YYYYMMDD>-<obsid>-<filter>[@<tile>]/  one per observation (and mosaic tile, see tile_of):
       series/<stem>.json            its series or frames (the jobs, moved here)
       frames/<stem>.fits            the calibrated frames (frame jobs; removed when the
                                     observation is over)
@@ -85,6 +85,28 @@ def is_trigger(hdr):
     return str(hdr.get('TARTYPE', '')).strip().upper() == 'G' or hdr.get('GRB_RA') is not None
 
 
+TILE_STEP = 0.25   # [deg] pointing offsets are rounded to this: a dither (FRAM-ORM +-0.033) stays in
+                   # its tile, a mosaic step (FRAM-LL 0.5-1, SBT 0.33-3.2) makes another one; the
+                   # rounding boundaries (0.125, 0.375, 0.625, ...) keep clear of those steps
+
+
+def tile_of(hdr):
+    """The mosaic tile of a frame: its commanded offset from the target (OFFSRA*cos(dec),
+    OFFSDEC) rounded to TILE_STEP, as '+1.75-1.75'; '' for the target's own pointing (and for
+    a frame without offsets).  A mosaic (grb_losleones.py, ojitos_adaptive.py) runs under one
+    OBSID; each tile is a field of its own and must be a series of its own."""
+    import math
+    try:
+        ra, dec = float(hdr.get('OFFSRA') or 0), float(hdr.get('OFFSDEC') or 0)
+        cd = math.cos(math.radians(float(hdr.get('ORIDEC') or hdr.get('TARDEC') or 0)))
+    except (TypeError, ValueError):
+        return ''
+    tx, ty = round(ra * cd / TILE_STEP) * TILE_STEP, round(dec / TILE_STEP) * TILE_STEP
+    if abs(tx) < TILE_STEP / 2 and abs(ty) < TILE_STEP / 2:
+        return ''
+    return f"{tx:+.2f}{ty:+.2f}"
+
+
 def queue_job(root, hdr, raw_path, ecsv_path, calibrated=None, frames=False, max_exptime=15.0):
     """Called by imgproc: drop a job for a kinetic series (or, with frames=True, a short
     frame of a trigger target, whose calibrated image is copied along), start the runner.
@@ -96,6 +118,7 @@ def queue_job(root, hdr, raw_path, ecsv_path, calibrated=None, frames=False, max
         'object': str(hdr.get('OBJECT', '')), 'filter': str(hdr.get('FILTER', 'UNK')),
         'ctime': float(hdr.get('CTIME', 0)) + float(hdr.get('USEC', 0)) / 1e6,
         'exptime': float(hdr.get('EXPTIME', 0)), 'ccd': hdr.get('CCD_NAME'), 'queued': time.time(),
+        'tile': tile_of(hdr),
     }
     root = os.path.abspath(root)
     spool = os.path.join(root, 'spool')
@@ -190,7 +213,9 @@ def ingest(root):
             os.remove(path)
             n += 1
             continue
-        key = f"{job['obsid']}-{job['filter']}"
+        # a mosaic tile is an observation of its own (one grid, one series); the end job's
+        # '*-<obsid>-*' still finds all of them
+        key = f"{job['obsid']}-{job['filter']}" + (f"@{job['tile']}" if job.get('tile') else '')
         hits = glob.glob(os.path.join(root, 'obs', f"*-{key}"))
         obs = hits[0] if hits else os.path.join(root, 'obs', f"{job['stem'][:8]}-{key}")
         os.makedirs(os.path.join(obs, 'series'), exist_ok=True)
