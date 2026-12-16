@@ -444,6 +444,11 @@ class ImageProcessor:
             want = (tuple(shape), origin)
         else:
             full = [g for g in geoms if g[1] is None]   # never a window from elsewhere
+            if shape is not None:
+                # it must hold the frame: a window-sized dark without window keywords (FRAM-LL
+                # 2x2 1024x1024) is no dark for a full-chip frame of that binning (a mosaic)
+                full = [g for g in full if g[0][0] is not None and g[0][1] is not None
+                        and g[0][0] >= shape[0] and g[0][1] >= shape[1]]
             if not full:
                 return None
             want = max(full, key=lambda g: (g[0][0] or 0) * (g[0][1] or 0))
@@ -678,6 +683,15 @@ class ImageProcessor:
                     if dark_data.shape != data.shape:   # a window-sized dark needs no crop
                         dark_data = dark_data[window]
                     flat_data = flat_data[window]
+                # a calibration of another geometry is a missing one, not a crash ('unreadable')
+                for kind, cal in (('nodark', dark_data), ('noflat', flat_data)):
+                    if np.shape(cal) != data.shape:
+                        self.failure = kind
+                        logger.error(f"{output_name}: {'dark' if kind == 'nodark' else 'flat'} "
+                                     f"{'x'.join(map(str, np.shape(cal)[::-1]))} does not fit the "
+                                     f"{'x'.join(map(str, data.shape[::-1]))} frame "
+                                     f"(chip={chip} bin={binx})")
+                        return None
 
                 # Two-faced (RTS) hot pixels: the dark of each at the level this frame shows
                 rts = self.find_rtspix(chip, temp, binx)
