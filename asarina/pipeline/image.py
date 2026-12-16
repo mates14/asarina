@@ -263,7 +263,11 @@ class ImageProcessor:
                 
             try:
                 with fits.open(filepath) as hdul:
-                    header = image_hdu(hdul).header
+                    # our calibration files keep IMAGETYP in the primary header, also those
+                    # with the data in extensions (the dark model: A, B, RMS, NUSED); a raw
+                    # frame tile-compressed under a .fits name has it in the image HDU
+                    header = hdul[0].header if 'IMAGETYP' in hdul[0].header \
+                        else image_hdu(hdul).header
                     chip = load_chip_id(header)
                     
                     try:
