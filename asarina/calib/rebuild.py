@@ -76,7 +76,9 @@ def sync(c, year):
     inc = ['--include=/[0-9]*/']
     for sub in ('darks', 'skyflats', 'flats'):
         inc += [f'--include=/[0-9]*/{sub}/', f'--include=/[0-9]*/{sub}/{cam}/***']
-    return run(['rsync', '-a', '--timeout=600'] + inc + ['--exclude=*', src, f'{dst}/'])
+    # BatchMode: a login that needs a password or a missing agent fails now, not by --timeout
+    return run(['rsync', '-a', '--timeout=600', '-e', 'ssh -o BatchMode=yes']
+               + inc + ['--exclude=*', src, f'{dst}/'])
 
 
 MASTER = re.compile(r'dark-(\d{3})-(\d+\.\d)-(\d+x\d+)-(\d+x\d+)\.fits$')
@@ -172,11 +174,11 @@ def rtscats(c, year, d):
     return ok
 
 
-def build(c, year, base):
+def build(c, year, base, sync_source=True):
     log(f"== {c['name']} ({c['chip']}) {year}")
     # the masters' year and the years of the RTS darks (to today in January: the new year's)
     since, until = rts_window(year)
-    if not all(sync(c, str(y)) for y in sorted({int(year)} | set(range(since.year, until.year + 1)))):
+    if sync_source and not all(sync(c, str(y)) for y in sorted({int(year)} | set(range(since.year, until.year + 1)))):
         return False
     if not run(['asarina-make-calib', '--year', year, '--archive', c['archive'],
                 '--camera', c['chip'], '--output', base]):
@@ -228,6 +230,8 @@ def main(argv=None):
                          'calibration falls back to the old year)')
     ap.add_argument('--only', nargs='*', help='cameras.ini sections (default: all)')
     ap.add_argument('--conf', help=f'camera table (default {CONF})')
+    ap.add_argument('--no-sync', action='store_true',
+                    help='build from the archive as it is, without fetching from source')
     g = ap.add_mutually_exclusive_group()
     g.add_argument('--install', action='store_true')
     g.add_argument('--pull', nargs='?', const=socket.gethostname().split('.')[0], metavar='HOST',
@@ -247,7 +251,7 @@ def main(argv=None):
     except OSError:
         sys.exit('asarina-calib-rebuild: running already')
     base = HOME / 'calib-new' / f'{dt.date.today():%Y%m%d}'
-    res = {c['name']: build(c, a.year, base) for c in cams.values()}
+    res = {c['name']: build(c, a.year, base, not a.no_sync) for c in cams.values()}
     log('summary: ' + ', '.join(f"{k} {'ok' if v else 'FAILED'}" for k, v in res.items()))
     sys.exit(0 if all(res.values()) else 1)
 
