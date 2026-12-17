@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """trigger-rerun - the D50/SBT/FRAM-ORM trigger chain on archived raw frames, as if in real time.
 
-  trigger-rerun.py --root ROOT --tel D50|SBT|FRAM-ORM [-P 8] [-j 8] [--only 53505,...] [--redo] LIST
+  trigger-rerun.py --root ROOT --tel D50|SBT|FRAM-ORM [-P 8] [-j 8] [--only 53505,...] [--redo|--replay] LIST
 
 ROOT (or $RERUN_ROOT): the rerun's root, ROOT/etc/<tel>.conf its asarina config (include = the
 repo's sites/<site>/asarina.conf plus the rerun's output paths), ROOT/triggers.dat and
@@ -230,6 +230,9 @@ def main():
     ap.add_argument('--tel', required=True, choices=('D50', 'SBT', 'FRAM-ORM'))
     ap.add_argument('--only', default='', help='comma separated targets')
     ap.add_argument('--redo', action='store_true', help='also targets done before')
+    ap.add_argument('--replay', action='store_true',
+                    help="only the steps and reports again, on the target's observations as they are "
+                         "(no imgproc: after a fix of the steps)")
     ap.add_argument('-P', type=int, default=8, help='parallel imgproc (default 8)')
     ap.add_argument('-j', '--jobs', type=int, default=8, help='framestep bins in parallel')
     args = ap.parse_args()
@@ -248,10 +251,26 @@ def main():
             continue
         name = f"{args.tel.lower()}-{trig['target']}"
         done = os.path.join(OUT, 'done', name)
-        if os.path.exists(done) and not args.redo:
+        if os.path.exists(done) and not (args.redo or args.replay):
             log(f"{name}: done before, skipped")
             continue
         t = time.time()
+        if args.replay:
+            obss = sorted(o for o in glob.glob(os.path.join(KIN, 'obs', '*'))
+                          if (js := glob.glob(os.path.join(o, 'series', '*.json')))
+                          and K._load(js[0], {}).get('target') == trig['target'])
+            old = K._load(done, {}) if os.path.exists(done) else {}
+            res = dict(old.get('obs') or {})
+            log(f"{name}: replay of {len(obss)} observations {[os.path.basename(o) for o in obss]}")
+            for obs in obss:
+                st = replay_obs(obs, args)
+                res[os.path.basename(obs)] = {k: st.get(k) for k in ('done', 'failed', 'step_frames', 'replay_seconds')}
+                log(f"{name} {os.path.basename(obs)}: steps {st['done']} failed {st['failed']}")
+            old.update(obs=res, replayed=time.strftime('%Y-%m-%dT%H:%M:%S'))
+            with open(done, 'w') as f:
+                json.dump(old, f, indent=1)
+            log(f"{name}: replayed in {time.time() - t:.0f} s")
+            continue
         rows = frames_of(trig, args.tel)
         if not rows:
             log(f"{name}: no frames in the archive")
