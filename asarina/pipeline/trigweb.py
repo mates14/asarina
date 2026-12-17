@@ -224,11 +224,34 @@ def write_page(tdir):
     kind = 'real time' if t['kind'] == 'rt' else 'final reprocessing'
     other = os.path.join(ROOT, 'arch' if t['kind'] == 'rt' else 'rt', t['name'])
     rows, imgs = [], []
-    for o in sorted(t['obs'], key=lambda o: (o['t_first'] is None, o['t_first'] or 0)):
+    # a mosaic (SBT ojitos_adaptive, LL grb_losleones): one observation per tile, <obs>@<dRA><dDec>
+    # (deg on the sky from the centre pointing, kinseries.tile_of); the tiles without a report
+    # (too few frames for a step, or every step failed) are listed from the rerun's done record
+    done_obs = ((meta.get('processing') or {}).get('obs') or {})
+    base = lambda name: re.sub(r'\.[a-z]+$', '', name)     # without trigweb's tag (.kin)
+    shown = {base(o['obs']) for o in t['obs']}
+    missing = {k: v for k, v in done_obs.items() if k not in shown}
+    mosaic = any('@' in k for k in shown | set(missing))
+    tile = lambda name: (base(name).split('@', 1)[1] if '@' in name else 'centre')
+    fsuffix = lambda name: base(name).split('@')[0].rsplit('-', 1)[-1]
+    fname = {fsuffix(o['obs']): o['filter'] for o in t['obs'] if o['filter']}
+    tile_th = '<th>pointing</th>' if mosaic else ''
+    tile_td = lambda name: f"<td>{e(tile(name))}</td>" if mosaic else ''
+    order = (lambda o: (o['filter'] or '', tile(o['obs']) != 'centre', tile(o['obs']))) if mosaic else \
+        (lambda o: (o['t_first'] is None, o['t_first'] or 0))
+    for o in sorted(t['obs'], key=order):
         rows.append(f"<tr class='{e(o['status'] or '')}'><td><a href='obs/{e(o['obs'])}/'>{e(o['obs'])}</a></td>"
-                    f"<td>{e(o['filter'] or '')}</td><td>{fmt_t(o['t_first'])} &hellip; {fmt_t(o['t_last'])}</td>"
+                    f"{tile_td(o['obs'])}<td>{e(o['filter'] or '')}</td><td>{fmt_t(o['t_first'])} &hellip; {fmt_t(o['t_last'])}</td>"
                     f"<td>{o['step']}</td><td>{o['deep_limit'] or ''}</td><td>{o['airmass'] or ''}</td>"
                     f"<td>{e(o['status'] or '')}</td><td>{e(o['cls'] or '')} {o['mag'] or ''}</td></tr>")
+    for k in sorted(missing, key=lambda k: (fname.get(fsuffix(k), fsuffix(k)), tile(k) != 'centre', tile(k))):
+        v = missing[k] or {}
+        n = v.get('frames')
+        why = (f"{n} frame{'s' if n != 1 else ''}: " if n else '') + \
+            ('every step failed' if v.get('failed') and not v.get('done') else 'too few for a step')
+        rows.append(f"<tr class='mut'><td>{e(k)}</td>{tile_td(k)}<td>{e(fname.get(fsuffix(k), fsuffix(k)))}</td>"
+                    f"<td colspan='6'>no report: {e(why)}</td></tr>")
+    for o in sorted(t['obs'], key=order):
         for im in ('lc.png', 'chart.png'):
             if os.path.exists(os.path.join(tdir, 'obs', o['obs'], im)):
                 imgs.append(f"<a href='obs/{e(o['obs'])}/'><img src='obs/{e(o['obs'])}/{im}' alt='{e(o['obs'])} {im}'></a>")
@@ -238,7 +261,7 @@ def write_page(tdir):
 <p><a href="../../">all triggers</a>{f" &middot; <a href='../../{'arch' if t['kind'] == 'rt' else 'rt'}/{e(t['name'])}/'>the {'final reprocessing' if t['kind'] == 'rt' else 'real-time page'}</a>" if os.path.isdir(other) else ''}</p>
 <h1>{e(SITES.get(t['site'], t['site']))} {e(t['target'])}: {e(t['event'] or '')}</h1>
 <p>{kind}. T0 {e(t['t0'] or '?')} UT, {pos}.{(' ' + e(t['note'])) if t['note'] else ''}</p>
-{rows_html or f'''<table><tr><th>observation</th><th>filter</th><th>after T0</th><th>step</th><th>deep limit</th><th>airmass</th><th>rating</th><th>best</th></tr>
+{rows_html or f'''<table><tr><th>observation</th>{tile_th}<th>filter</th><th>after T0</th><th>step</th><th>deep limit</th><th>airmass</th><th>rating</th><th>best</th></tr>
 {''.join(rows)}</table>'''}
 <p>{''.join(imgs)}</p>
 <p class="mut">trigweb, {time.strftime('%Y-%m-%d %H:%M')} UT</p></body></html>"""

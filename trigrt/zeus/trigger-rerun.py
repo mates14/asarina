@@ -264,7 +264,8 @@ def main():
             log(f"{name}: replay of {len(obss)} observations {[os.path.basename(o) for o in obss]}")
             for obs in obss:
                 st = replay_obs(obs, args)
-                res[os.path.basename(obs)] = {k: st.get(k) for k in ('done', 'failed', 'step_frames', 'replay_seconds')}
+                res[os.path.basename(obs)] = dict({k: st.get(k) for k in ('done', 'failed', 'step_frames', 'replay_seconds')},
+                                              frames=len(glob.glob(os.path.join(obs, 'series', '*.json'))))
                 log(f"{name} {os.path.basename(obs)}: steps {st['done']} failed {st['failed']}")
             old.update(obs=res, replayed=time.strftime('%Y-%m-%dT%H:%M:%S'))
             with open(done, 'w') as f:
@@ -295,7 +296,8 @@ def main():
         res = {}
         for obs in obss:
             st = replay_obs(obs, args)
-            res[os.path.basename(obs)] = {k: st.get(k) for k in ('done', 'failed', 'step_frames', 'replay_seconds')}
+            res[os.path.basename(obs)] = dict({k: st.get(k) for k in ('done', 'failed', 'step_frames', 'replay_seconds')},
+                                              frames=len(glob.glob(os.path.join(obs, 'series', '*.json'))))
             log(f"{name} {os.path.basename(obs)}: steps {st['done']} failed {st['failed']}")
         with open(done, 'w') as f:
             json.dump({'frames': len(rows), 'imgproc_ok': rcs.count(0), 'obs': res,
