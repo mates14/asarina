@@ -41,7 +41,8 @@ Setup (~/.config/asarina/reprocess-HOST.ini if there is one, else reprocess.ini)
     timeout = 1800          # s per frame
     nice = 10
     settle_days = 2         # leave the latest nights to real time
-    photdb = yes            # insert into / delete from the photometric DB
+    photdb = yes            # insert into / delete from the photometric DB; defer: not now,
+                            # every frame marked db 'error: deferred', for a later reupload
 
     [archive D50]
     root = /storage/archive-images/D50/images
@@ -277,7 +278,11 @@ class Reprocessor:
         self.timeout = r.getfloat('timeout', 1800)
         self.nice = r.getint('nice', 10)
         self.settle_days = r.getint('settle_days', 2)
-        self.use_photdb = r.getboolean('photdb', False)
+        # photdb = yes | no | defer: defer (the DB is down or its disk full) records every
+        # frame as 'error: deferred', without connecting; reupload inserts them later
+        pv = r.get('photdb', 'no').split('#')[0].strip().lower()
+        self.defer_photdb = pv == 'defer'
+        self.use_photdb = self.defer_photdb or r.getboolean('photdb', False)
         self.archives = archives
         self.pipelines = {a.name: a.pipeline() for a in archives}
         self.version = _code_version()
@@ -347,6 +352,8 @@ class Reprocessor:
         """Insert the frame into the photometric DB, or delete it; what was done"""
         if not self.use_photdb:
             return None
+        if self.defer_photdb:
+            return "error: deferred (photdb = defer)" + ("" if ecsv else ", a delete")
         from asarina.pipeline import photdb
         from asarina.pipeline.pipeline_utils import db_gate
         from asarina.config import load_config
@@ -729,7 +736,7 @@ def reupload(setup, args):
     archives = {s.split(None, 1)[1]: Archive(s.split(None, 1)[1], setup[s])
                 for s in setup.sections() if s.startswith('archive ')}
     rp = Reprocessor(setup, list(archives.values()))
-    rp.use_photdb = True
+    rp.use_photdb, rp.defer_photdb = True, False
 
     where, params = _where(args)
     cond = (where + ' AND ' if where else ' WHERE ') + "db LIKE 'error%'"
