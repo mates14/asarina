@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fram-ll-replay - the FRAM LL trigger chain on archived raw frames, as if in real time.
 
-  fram-ll-replay.py [--pid 6205,40032] [--karpov] [-P 8] <rawdir>...
+  fram-ll-replay.py [--pid 6205,40032] [--karpov] [--size 2072x2063] [-P 8] <rawdir>...
                                      e.g. fram-ll/archive/ll/2020/20200204/51407/NF4
 
 For each raw directory (one trigger's NF4 frames, bad/ included): the frames of the
@@ -35,8 +35,11 @@ from concurrent.futures import ThreadPoolExecutor
 D = '/storage/home/mates/fram-ll'
 ARCH = os.environ.get('FRAM_LL_ARCH', os.path.join(D, 'arch'))
 KIN = os.path.join(ARCH, 'kin')
-sys.path.insert(0, os.path.join(D, 'src-asarina'))
-os.environ['PYTHONPATH'] = os.path.join(D, 'src-asarina')   # kinseries' framestep subprocesses
+# the code: the pinned copy D/src-asarina, or FRAM_LL_SRC (e.g. ~/asarina for the mosaics, which need
+# the per-tile observations and the flat by size of 2026-12)
+SRC = os.environ.get('FRAM_LL_SRC', os.path.join(D, 'src-asarina'))
+sys.path.insert(0, SRC)
+os.environ['PYTHONPATH'] = SRC   # kinseries' framestep subprocesses
 import numpy as np  # noqa: E402
 from astropy.io import fits  # noqa: E402
 from asarina.pipeline import kinseries as K  # noqa: E402
@@ -222,7 +225,7 @@ def build_calibset(name, hdrs, frames=None):
     return root
 
 
-def select(rawdir, pids):
+def select(rawdir, pids, size=(1024, 1024)):
     out = []
     for p in glob.glob(os.path.join(rawdir, '**', '*.fits'), recursive=True):
         try:
@@ -231,7 +234,7 @@ def select(rawdir, pids):
             continue
         nx = h.get('ZNAXIS1', h.get('NAXIS1'))
         ny = h.get('ZNAXIS2', h.get('NAXIS2'))
-        if str(h.get('PRODUCT_ID')) in pids and h.get('BINX') == 2 and (nx, ny) == (1024, 1024):
+        if str(h.get('PRODUCT_ID')) in pids and h.get('BINX') == 2 and (nx, ny) == size:
             out.append((float(h.get('CTIME', 0)) + float(h.get('USEC', 0)) / 1e6, p, h))
     out.sort(key=lambda x: x[0])
     return [x[1] for x in out], [x[2] for x in out]
@@ -242,7 +245,7 @@ def imgproc(src, tmp, calib_root=None):
     with fits.open(src) as F:
         hdu = F[1] if (not F[0].header.get('NAXIS') and len(F) > 1) else F[0]
         fits.PrimaryHDU(hdu.data, hdu.header).writeto(dst, overwrite=True)
-    env = dict(os.environ, PYTHONPATH=os.path.join(D, 'src-asarina'))
+    env = dict(os.environ, PYTHONPATH=SRC)
     if calib_root:
         env['ASARINA_CALIB_ROOT'] = calib_root
     r = subprocess.run(['timeout', '900', sys.executable, '-m', 'asarina.pipeline.imgproc',
@@ -308,7 +311,7 @@ def replay_obs(obs, args):
         for f in glob.glob(os.path.join(obs, 'step[0-9][0-9]', 'deep.fits')):
             if int(os.path.basename(os.path.dirname(f))[4:]) != newest:
                 os.remove(f)
-    env = dict(os.environ, PYTHONPATH=os.path.join(D, 'src-asarina'))
+    env = dict(os.environ, PYTHONPATH=SRC)
     with open(os.path.join(obs, 'trigreport.log'), 'w') as lf:
         subprocess.run([sys.executable, '-m', 'asarina.pipeline.trigreport', 'build', obs],
                        env=env, stdout=lf, stderr=subprocess.STDOUT)
@@ -343,7 +346,7 @@ def setup(redo=False):
 
 def pages():
     """Every trigger page and ARCH/index.html, also for triggers the deep search never ran on."""
-    env = dict(os.environ, PYTHONPATH=os.path.join(D, 'src-asarina'), FRAM_LL_ROOT=ARCH, FRAM_LL_PUBLISH='0')
+    env = dict(os.environ, PYTHONPATH=SRC, FRAM_LL_ROOT=ARCH, FRAM_LL_PUBLISH='0')
     subprocess.run([sys.executable, os.path.join(D, 'bin', 'fram-ll-deep.py'), '--pages'], env=env,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -357,6 +360,9 @@ def main():
     ap.add_argument('-j', '--jobs', type=int, default=8, help='framestep bins in parallel')
     ap.add_argument('--no-deep', action='store_true')
     ap.add_argument('--redo', action='store_true', help='empty ARCH first (a full rerun)')
+    ap.add_argument('--size', default='1024x1024',
+                    help="frame size NXxNY (default the 1024x1024 window; 2072x2063: the full-chip "
+                         "frames of the grb_losleones.py mosaics, calibrated from ~/calib, not --karpov)")
     args = ap.parse_args()
     setup(args.redo)
     for d in ('kin/obs', 'tmp', 'trigger'):
@@ -370,9 +376,10 @@ def main():
         if os.path.exists(done):
             log(f"{name}: done before, skipped")
             continue
-        frames, hdrs = select(rawdir, set(args.pid.split(',')))
+        size = tuple(int(x) for x in args.size.split('x'))
+        frames, hdrs = select(rawdir, set(args.pid.split(',')), size)
         if not frames:
-            log(f"{name}: no frames of {args.pid} 2x2 1024x1024")
+            log(f"{name}: no frames of {args.pid} 2x2 {args.size}")
             continue
         croot = build_calibset(name, hdrs, frames) if args.karpov else None
         t = time.time()
