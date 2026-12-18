@@ -384,16 +384,27 @@ class Reprocessor:
         return dict(TERM=os.environ.get('TERM', 'xterm'), DISPLAY='', LANG='C',
                     OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1')
 
+    KILL_GRACE = 20     # [s] after a SIGTERM, what is left of the group gets SIGKILL
+
     def _kill(self, proc, host, pgid, sig):
-        """Signal the frame's process group: here, or on its machine"""
+        """Signal the frame's process group: here, or on its machine.  A SIGTERM is followed
+        by a SIGKILL of the group KILL_GRACE later: IRAF's ecl.e ignores SIGTERM, outlives
+        imgproc and then spins at 100 % CPU (nine of them on bis for two days, 2026-12-16..18)."""
         if pgid is None:
-            try:
-                os.killpg(proc.pid, sig)
-            except ProcessLookupError:
-                pass
+            def k(s):
+                try:
+                    os.killpg(proc.pid, s)
+                except ProcessLookupError:
+                    pass
+            k(sig)
+            if sig == signal.SIGTERM:
+                threading.Timer(self.KILL_GRACE, k, args=(signal.SIGKILL,)).start()
             return
-        subprocess.run(host.ssh(f'kill -{sig.name.removeprefix("SIG")} -- -{pgid} 2>/dev/null'),
-                       stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        cmd = f'kill -{sig.name.removeprefix("SIG")} -- -{pgid} 2>/dev/null'
+        if sig == signal.SIGTERM:
+            cmd += f'; sleep {self.KILL_GRACE}; kill -KILL -- -{pgid} 2>/dev/null'
+        subprocess.run(host.ssh(cmd), stdin=subprocess.DEVNULL, capture_output=True,
+                       timeout=60 + self.KILL_GRACE)
 
     def _find_ecsv(self, a, path, host):
         ecsvs = self._old_ecsvs(a, path)
