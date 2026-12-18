@@ -115,6 +115,7 @@ class ImageProcessor:
         self.dophot_filter_terms = dophot_filter_terms
         self.master_darks = {}
         self.master_flats = {}
+        self.flats_by_shape = {}     # (chip, filter, binx) -> {(ny, nx): path}
         self.dark_models = {}       # chip -> temp -> binx -> darkmodel file (asarina-darkmodel)
         self._dark_model_cache = {}
         self.rts_cats = {}          # chip -> temp -> binx -> RTS pixel catalogue (asarina-rtspix)
@@ -330,6 +331,10 @@ class ImageProcessor:
                         if binx not in self.master_flats[chip][fltr]:
                             self.master_flats[chip][fltr][binx] = filepath
                             num_flats += 1
+                        # and by size: a chip with flats of two geometries in one binning (FRAM-LL
+                        # 2x2: the 1024x1024 window, and the full chip of the mosaics)
+                        shp = (header.get('NAXIS2'), header.get('NAXIS1'))
+                        self.flats_by_shape.setdefault((chip, fltr, binx), {}).setdefault(shp, filepath)
                         
                     elif image_type == 'object':
                         self.objects.append(filepath)
@@ -554,17 +559,21 @@ class ImageProcessor:
         d = nread * (m['M0'] + m['M1'] * t + m['A'] + m['B'] * t)
         return d, f"{os.path.basename(path)} {nread}x{t:g}s"
 
-    def _find_flat_in_memory(self, chip: str, fltr: str, binx: int) -> Optional[str]:
-        """Search already-loaded flats for a match (no I/O)."""
+    def _find_flat_in_memory(self, chip: str, fltr: str, binx: int, shape=None) -> Optional[str]:
+        """Search already-loaded flats for a match (no I/O): of exactly this shape if there is
+        one, else the flat of the binning (a full frame, cropped for a window)."""
+        exact = self.flats_by_shape.get((chip, fltr, binx), {}).get(tuple(shape) if shape is not None else None)
+        if exact is not None:
+            return exact
         if (chip not in self.master_flats or
                 fltr not in self.master_flats[chip] or
                 binx not in self.master_flats[chip][fltr]):
             return None
         return self.master_flats[chip][fltr][binx]
 
-    def find_flat(self, chip: str, fltr: str, binx: int) -> Optional[str]:
+    def find_flat(self, chip: str, fltr: str, binx: int, shape=None) -> Optional[str]:
         """Find matching flat field, falling back to adjacent years if needed."""
-        result = self._find_flat_in_memory(chip, fltr, binx)
+        result = self._find_flat_in_memory(chip, fltr, binx, shape)
         if result is not None:
             return result
 
@@ -572,7 +581,7 @@ class ImageProcessor:
         for year in self._year_search_order():
             _, flats = self._load_calibration_year(year)
             if flats > 0:
-                result = self._find_flat_in_memory(chip, fltr, binx)
+                result = self._find_flat_in_memory(chip, fltr, binx, shape)
                 if result is not None:
                     logger.info(f"Using flat from {year} as fallback "
                                 f"(not available for {self.observation_year})")
@@ -621,7 +630,7 @@ class ImageProcessor:
 
                 # Find calibration frames: the dark model if there is one, else a master dark
                 win0 = self._parse_ccdsec(header)
-                flat_path = self.find_flat(chip, fltr, binx)
+                flat_path = self.find_flat(chip, fltr, binx, shape=data.shape)
                 model_data, model_desc = self.model_dark(chip, temp, binx, expt, self.readouts(header))
                 if model_data is not None and flat_path is not None and \
                         model_data.shape != fits.getdata(flat_path).shape:

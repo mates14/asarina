@@ -32,5 +32,14 @@ for src in sorted(glob.glob(os.path.join(d, "flat-*-1x1.fits"))):
     hdr["WINY0"] = (Y0, "unbinned 0-based y origin of the window")
     hdr["HISTORY"] = f"2x2 mean-binned {N}x{N} window of {os.path.basename(src)}"
     out = src.replace("-1x1.fits", "-2x2.fits")
+    if os.path.exists(out):
+        # a master of real 2x2 sky flats (full chip, for the grb_losleones.py mosaics, whose
+        # frames are full-chip 2x2): kept under its size, asarina-image picks a flat by size
+        with fits.open(out) as h:
+            oh = h[0].header
+            if "WINX0" not in oh and oh.get("NAXIS1", N) != N:
+                full = out.replace(".fits", f"-{oh['NAXIS1']}x{oh['NAXIS2']}.fits")
+                os.replace(out, full)
+                print(f"{os.path.basename(out)} (full chip, {oh['NAXIS1']}x{oh['NAXIS2']}) -> {os.path.basename(full)}")
     fits.PrimaryHDU(b.astype(np.float32), hdr).writeto(out, overwrite=True)
     print(f"{os.path.basename(out)}: median 1, p1/p99 {np.percentile(b, 1):.4f}/{np.percentile(b, 99):.4f}")
