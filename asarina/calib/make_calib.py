@@ -1016,7 +1016,11 @@ def group_darks(stats_list: list) -> dict:
 
 
 def group_flats(stats_list: list) -> dict:
-    """Group flat frames by filter, binning, and readout mode."""
+    """Group flat frames by filter, binning, readout mode and frame size.
+
+    A year can hold two readouts of one chip (FRAM-ORM 2019: 1056x1024 data section to
+    June, 1062x1026 with the overscan after): the flats of each size make their own
+    master, never one mixed stack."""
     groups = defaultdict(list)
 
     for s in stats_list:
@@ -1024,7 +1028,7 @@ def group_flats(stats_list: list) -> dict:
             continue
 
         readmode = s.get('readmode', '') or ''
-        key = (s['filter'], s['binning'], readmode)
+        key = (s['filter'], s['binning'], readmode, (s.get('naxis1'), s.get('naxis2')))
         groups[key].append(s)
 
     return dict(groups)
@@ -1671,18 +1675,29 @@ def create_master_flats(flat_groups: dict, master_darks: dict, output_dir: Path,
                         dry_run: bool = False, max_flats: int = None) -> dict:
     """Create master flat frames from grouped flats."""
     master_flats = {}
+    # the largest size of a (filter, binning, readmode) keeps the plain name, another size
+    # is named by it (flat-R-1x1-1056x1024.fits); asarina-image picks a flat by size
+    largest = {}
+    for k in flat_groups:
+        if len(k) >= 4 and k[3][0] and k[3][1]:
+            b = k[:3]
+            if b not in largest or k[3][0] * k[3][1] > largest[b][0] * largest[b][1]:
+                largest[b] = k[3]
 
     for group_key, group in flat_groups.items():
-        # Key - (filter, bin[, readmode])
+        # Key - (filter, bin[, readmode[, (naxis1, naxis2)]])
         filter_name, binning = group_key[0], group_key[1]
         readmode = group_key[2] if len(group_key) >= 3 else ""
+        size = group_key[3] if len(group_key) >= 4 else None
         if len(group) < 1:
             continue
 
         mode_suffix = f"-{readmode}" if readmode else ""
-        output_name = f"flat-{filter_name}-{binning}{mode_suffix}.fits"
+        other = size and size[0] and largest.get(group_key[:3]) not in (None, size)
+        size_suffix = f"-{size[0]}x{size[1]}" if other else ""
+        output_name = f"flat-{filter_name}-{binning}{mode_suffix}{size_suffix}.fits"
         output_path = output_dir / output_name
-        flat_key = (filter_name, binning, readmode)
+        flat_key = (filter_name, binning, readmode) + ((size,) if other else ())
 
         if output_path.exists():
             log(f"{output_name} already exists, skipping", "info")
