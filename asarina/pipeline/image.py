@@ -495,20 +495,31 @@ class ImageProcessor:
                 return get()
         return None
 
-    def find_rtspix(self, chip: str, temp: float, binx: int):
+    def find_rtspix(self, chip: str, temp: float, binx: int, shape=None):
         """The RTS pixel catalogue (asarina-rtspix) of this chip, temperature and binning of
         the observation year, else of the year before (January, before the new year has its
         own: the last one of the old year reaches into it); loaded, or None.  The pixels come
         and go, so a catalogue is only good near its dates: the caller checks the frame's date
         against its DATE0..DATE1 +- 30 d (rtspix.covers), which also keeps a later year's
-        catalogue off older frames.  Looks only for rtspix-*.fits in calib_root/chip/year:
+        catalogue off older frames.  With shape (ny, nx): a catalogue of exactly that frame
+        size, else one at least as large (a full frame, cropped by the origin for a window),
+        never a smaller one (FRAM-LL 2x2: the 1024x1024 window catalogue is not for the
+        full-chip mosaic frames).  Looks only for rtspix-*.fits in calib_root/chip/year:
         never loads darks or flats."""
+        from asarina.calib.rtspix import geometry
         rt = self._round_temperature(temp)
-        key = (chip, rt, binx)
+        key = (chip, rt, binx, tuple(shape) if shape is not None else None)
         if key not in self._rts_found:
-            path = self.rts_cats.get(chip, {}).get(rt, {}).get(binx)
+            def fits_frame(g):
+                return shape is None or g is None or (g[0] >= shape[0] and g[1] >= shape[1])
+            def best(cands):            # [(path, geometry)]
+                ok = [c for c in cands if fits_frame(c[1])]
+                exact = [c for c in ok if shape is not None and c[1] == tuple(shape)]
+                return (exact or ok or [(None, None)])[0][0]
             years = [self.observation_year, self.observation_year - 1] if self.observation_year else []
-            for year in years if path is None and chip else []:
+            path = None
+            for year in years if chip else []:
+                cands = []
                 for f in sorted((self.calib_root / chip / str(year)).glob('rtspix-*.fits')):
                     try:
                         h = fits.getheader(f)
@@ -516,10 +527,13 @@ class ImageProcessor:
                         continue
                     if h.get('IMAGETYP') == 'rtspix' and 'CCD_TEMP' in h and \
                             self._round_temperature(h['CCD_TEMP']) == rt and int(h.get('BINX', 1)) == binx:
-                        path = str(f)
-                        break
+                        cands.append((str(f), geometry(h, f)))
+                path = best(cands)
                 if path is not None:
                     break
+            if path is None and not years:
+                p0 = self.rts_cats.get(chip, {}).get(rt, {}).get(binx)
+                path = best([(p0, geometry(fits.getheader(p0), p0))]) if p0 else None
             self._rts_found[key] = path
         path = self._rts_found[key]
         if path is None:
@@ -703,7 +717,7 @@ class ImageProcessor:
                         return None
 
                 # Two-faced (RTS) hot pixels: the dark of each at the level this frame shows
-                rts = self.find_rtspix(chip, temp, binx)
+                rts = self.find_rtspix(chip, temp, binx, shape=data.shape)
                 mjd = (float(c_time) + 0.5 * float(expt)) / 86400.0 + 40587.0
                 if rts is not None:
                     from asarina.calib.rtspix import covers

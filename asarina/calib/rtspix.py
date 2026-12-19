@@ -299,12 +299,25 @@ def write(path, b):
             fits.Column('SEP', 'E', array=np.array([r[3] for r in b['rows']], np.float32)),
             fits.Column('SEPN', 'E', array=np.array([r[4] for r in b['rows']], np.float32)),
             fits.Column('NTR', 'J', array=np.array([r[5] for r in b['rows']], np.int32))]
+    if b.get('shape'):
+        h['RTSNX'] = (int(b['shape'][1]), 'frame size the catalogue is of')
+        h['RTSNY'] = (int(b['shape'][0]), 'frame size the catalogue is of')
     t = fits.BinTableHDU.from_columns(cols, name='RTS')
     t.header['COMMENT'] = 'X, Y: 0-based full-frame indices, data[Y, X]'
     fits.HDUList([fits.PrimaryHDU(header=h), t]).writeto(path, overwrite=True)
 
 
 # ---------------------------------------------------------------------------- apply
+
+def geometry(header, path=''):
+    """(ny, nx) of the frames a catalogue is of: RTSNY/RTSNX, or the file name's NXxNY
+    (catalogues before 2026-12-19), or None."""
+    if header.get('RTSNX') and header.get('RTSNY'):
+        return int(header['RTSNY']), int(header['RTSNX'])
+    import re
+    m = re.search(r'-(\d+)x(\d+)\.fits', os.path.basename(str(path)))
+    return (int(m.group(2)), int(m.group(1))) if m else None
+
 
 def load(path):
     with fits.open(path) as f:
