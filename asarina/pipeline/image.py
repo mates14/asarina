@@ -495,23 +495,27 @@ class ImageProcessor:
                 return get()
         return None
 
-    def find_rtspix(self, chip: str, temp: float, binx: int, shape=None):
+    def find_rtspix(self, chip: str, temp: float, binx: int, shape=None, windowed=False):
         """The RTS pixel catalogue (asarina-rtspix) of this chip, temperature and binning of
         the observation year, else of the year before (January, before the new year has its
         own: the last one of the old year reaches into it); loaded, or None.  The pixels come
         and go, so a catalogue is only good near its dates: the caller checks the frame's date
         against its DATE0..DATE1 +- 30 d (rtspix.covers), which also keeps a later year's
         catalogue off older frames.  With shape (ny, nx): a catalogue of exactly that frame
-        size, else one at least as large (a full frame, cropped by the origin for a window),
-        never a smaller one (FRAM-LL 2x2: the 1024x1024 window catalogue is not for the
-        full-chip mosaic frames).  Looks only for rtspix-*.fits in calib_root/chip/year:
+        size, else - for a window whose place on the chip is known (windowed) - one at least
+        as large, read at the window's origin; never a smaller one (FRAM-LL 2x2: the 1024x1024
+        window catalogue is not for the full-chip mosaic frames), nor a larger one for a frame
+        of unknown origin (FRAM-ORM to 2019-06: the 1056x1024 data section, whose 1062x1026
+        catalogue would be 2 rows off).  Looks only for rtspix-*.fits in calib_root/chip/year:
         never loads darks or flats."""
         from asarina.calib.rtspix import geometry
         rt = self._round_temperature(temp)
-        key = (chip, rt, binx, tuple(shape) if shape is not None else None)
+        key = (chip, rt, binx, tuple(shape) if shape is not None else None, bool(windowed))
         if key not in self._rts_found:
             def fits_frame(g):
-                return shape is None or g is None or (g[0] >= shape[0] and g[1] >= shape[1])
+                if shape is None or g is None:
+                    return True
+                return g == tuple(shape) or (windowed and g[0] >= shape[0] and g[1] >= shape[1])
             def best(cands):            # [(path, geometry)]
                 ok = [c for c in cands if fits_frame(c[1])]
                 exact = [c for c in ok if shape is not None and c[1] == tuple(shape)]
@@ -717,7 +721,7 @@ class ImageProcessor:
                         return None
 
                 # Two-faced (RTS) hot pixels: the dark of each at the level this frame shows
-                rts = self.find_rtspix(chip, temp, binx, shape=data.shape)
+                rts = self.find_rtspix(chip, temp, binx, shape=data.shape, windowed=window is not None)
                 mjd = (float(c_time) + 0.5 * float(expt)) / 86400.0 + 40587.0
                 if rts is not None:
                     from asarina.calib.rtspix import covers
