@@ -748,7 +748,19 @@ def archive_cut(c, wcs, shape, path):
 
 
 def _deep_cut(obs, ra, dec, nmax=60):
-    """Our own deep view: the mean of the frames projected onto the observation's grid (proj/)."""
+    """Our own deep view: the last step's deep image (on the observation's grid), else the mean of
+    the frames projected onto that grid (proj/)."""
+    from astropy.io import fits as _fits
+    from astropy.wcs import WCS as _WCS
+    for dp in sorted(glob.glob(os.path.join(obs.path, 'step[0-9][0-9]', 'deep.fits')))[-1:]:
+        try:
+            hd = _fits.getheader(dp)
+            w = _WCS(hd) if hd.get('CTYPE1') else _WCS(_fits.Header.fromtextfile(os.path.join(obs.path, 'skel.hdr')))
+            r = _image_cut(dp, ra, dec, wcs=w)
+            if r is not None:
+                return r[0] - np.nanmedian(r[0]), r[1], f"step {os.path.basename(os.path.dirname(dp))[4:]}"
+        except Exception:
+            pass
     ps = sorted(glob.glob(os.path.join(obs.path, 'proj', '*.fits')))
     if not ps:
         return None
@@ -793,7 +805,7 @@ def plot_cutouts(c, obs, out, n, j, nmax=CUT_FRAMES):
     ref_wcs = ref_shape = None
     if deep is not None:
         ref_wcs, ref_shape = deep[1], deep[0].shape
-        panels.append(('deep', deep[0], f"our deep ({deep[2]} frames)"))
+        panels.append(('deep', deep[0], f"our deep ({deep[2]})" if isinstance(deep[2], str) else f"our deep ({deep[2]} frames)"))
     idx = np.unique(np.linspace(0, len(srcs) - 1, min(nmax, len(srcs))).astype(int)) if srcs else []
     for i in idx:
         f = srcs[i]
@@ -827,8 +839,8 @@ def plot_cutouts(c, obs, out, n, j, nmax=CUT_FRAMES):
         a.set_title(title, fontsize=9)
     for a in ax:
         a.set_xticks([]); a.set_yticks([])
-    if arch:   # the archive's jpg is drawn top-down: flip it to match origin='lower'
-        ax[0].invert_yaxis()
+    # (the archive's jpg has its rows top-down: origin='upper' puts it as our origin='lower' cutouts,
+    # checked by cross-correlation against our deep image on SBT and D50, opposite parities)
     fig.suptitle(f"{obs.label}  (same orientation in all panels)", fontsize=10)
     return _save(fig, out, f'cand{n:02d}-cut{j}.png')
 

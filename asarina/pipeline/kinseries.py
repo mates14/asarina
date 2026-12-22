@@ -474,12 +474,12 @@ def serve(root, args):
                 log.info(f"{os.path.basename(obs)}: no frame for {OBS_ACTIVE / 3600:g} h, taken as over")
             idle = False
         if idle:
-            # over: the copies of the calibrated frames go (4 MB each, ~150 per trigger)
-            for f in glob.glob(os.path.join(obs, 'step[0-9][0-9]', 'deep.fits')) + \
-                    glob.glob(os.path.join(obs, 'step[0-9][0-9]', 'part[0-9]*.fits')):
+            # over: the copies of the calibrated frames go (4 MB each, ~150 per trigger); the
+            # projected frames (proj/) and the last step's deep image stay - the evidence pages
+            # cut from them (asarina.pipeline.evidence), and older steps' parts are no use
+            deeps = sorted(glob.glob(os.path.join(obs, 'step[0-9][0-9]', 'deep.fits')))
+            for f in deeps[:-1] + glob.glob(os.path.join(obs, 'step[0-9][0-9]', 'part[0-9]*.fits')):
                 os.remove(f)
-            if os.path.isdir(os.path.join(obs, 'proj')):   # framestep's projection cache
-                shutil.rmtree(os.path.join(obs, 'proj'), ignore_errors=True)
             if os.path.isdir(os.path.join(obs, 'frames')):
                 shutil.rmtree(os.path.join(obs, 'frames'), ignore_errors=True)
                 log.info(f"{os.path.basename(obs)}: over, calibrated frames removed")
