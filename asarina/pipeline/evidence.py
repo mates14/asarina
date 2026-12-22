@@ -483,9 +483,8 @@ def obs_evidence(c, obs, rows, field, gi_cand):
         # brightens towards the horizon against a calibration made of bluer stars; EP 261221, MCC 446
         # g-i 1.64: chi2/dof 4.3 -> 1.0); its uncertainty (the field's scatter about the relation) added
         m_raw, X_ok = m.copy(), np.isfinite(X)
-        # (only where the field's own airmass range measures its slopes: ORM over 1.23-1.28 gave -0.24 mag/airmass)
-        if field.ok and field.cterm and np.isfinite(gi_cand) and X_ok.sum() >= 5 and \
-                np.ptp(field.X[np.isfinite(field.X)]) >= CTERM_DX:
+        # (over a small airmass range the correction is small whatever the slope: no guard needed)
+        if field.ok and field.cterm and np.isfinite(gi_cand) and X_ok.sum() >= 5:
             pred = field.cterm['k'][0] * gi_cand + field.cterm['k'][1]
             dXm = np.where(X_ok, X - np.median(X[X_ok]), 0.0)
             m = m - pred * dXm
@@ -494,6 +493,7 @@ def obs_evidence(c, obs, rows, field, gi_cand):
                                            chi2_corrected=_f(_chi(m, e), 2),
                                            airmass=[_f(np.min(X[X_ok]), 2), _f(np.max(X[X_ok]), 2)])
         chi = _chi(m, e)
+        num['_series'] = dict(t=t, m=m, e=e, raw=m_raw, kind=kinds, X=X)
         lt = np.log10(np.maximum(t, 1))
         (_, b), (_, eb) = _wfit(lt, m, e)
         num['variability'] = dict(chi2_const=_f(chi, 2), mag_per_dex=_f(b), err=_f(eb), points=len(pts))
@@ -614,7 +614,6 @@ def global_evidence(c, obs_list):
 # ---------------------------------------------------------------- plots
 
 MK = {'frame': ('o', 4), 'single': ('.', 6), 'bin': ('s', 6), 'deep': ('D', 8)}
-CTERM_DX = 0.15  # airmass range over which the field's colour term is measured at all
 EXTENDED = 1.4   # FWHM against sources of its brightness above which it counts as extended
 ARCHIVE = 'https://alasky.cds.unistra.fr/hips-image-services/hips2fits'
 
@@ -660,6 +659,25 @@ def plot_candidate(c, per_obs, out, n):
     a.grid(alpha=0.3)
     names.append(_save(fig, out, f'cand{n:02d}-lc.png'))
 
+    # what the variability test sees: each photometry about its own mean, the colour term out
+    ser = [(j, o, num['_series'], num.get('colour_corrected')) for j, (o, _r, _f, _g, _e, num) in enumerate(per_obs)
+           if num.get('_series') is not None]
+    if ser:
+        fig, a = plt.subplots(figsize=(13, 4.5))
+        for j, o, sv, cc in ser:
+            for kd in sorted(set(sv['kind'])):
+                q = sv['kind'] == kd
+                mk, ms = MK.get(kd, ('o', 4))
+                a.errorbar(sv['t'][q], sv['m'][q], sv['e'][q], fmt=mk, ms=ms, color=f'C{j}', alpha=0.8,
+                           label=f"{o.label}: {kd}" + (" (colour term out)" if cc else ''))
+                if cc:
+                    a.plot(sv['t'][q], sv['raw'][q], mk, ms=ms, mfc='none', color=f'C{j}', alpha=0.35)
+        a.axhline(0, color='0.5', lw=0.8)
+        a.set_xscale('log'); a.invert_yaxis(); a.set_xlabel('t − T0 [s]'); a.set_ylabel('mag − mean of its photometry')
+        a.set_title('what the variability test sees (hollow: before the colour term is taken out)')
+        a.legend(fontsize=8, ncol=3, loc='best'); a.grid(alpha=0.3)
+        names.append(_save(fig, out, f'cand{n:02d}-var.png'))
+
     best = max(per_obs, key=lambda p: sum(r['det'] and r['kind'] in ('frame', 'single') for r in p[1]))
     obs, rows, field, gi, ev, num = best
     d = [r for r in rows if r['det'] and r['kind'] in ('frame', 'single') and np.isfinite(r['airmass'])]
@@ -680,9 +698,12 @@ def plot_candidate(c, per_obs, out, n):
         sc = a.scatter(X, m - np.median(m), c=np.log10(np.maximum([r['t'] for r in d], 1)), s=18, cmap='viridis',
                        label='candidate')
         fig.colorbar(sc, ax=a).set_label('log (t − T0)')
-        if ct and ct.get('predicted') is not None:
+        cc = num.get('colour_corrected')
+        pr = ct['predicted'] if ct and ct.get('predicted') is not None else (cc['slope'] if cc else None)
+        if pr is not None:
             xx = np.array([X.min(), X.max()])
-            a.plot(xx, ct['predicted'] * (xx - np.median(X)), 'r--', lw=1.5, label='colour term of its colour')
+            a.plot(xx, pr * (xx - np.median(X)), 'r--', lw=1.5,
+                   label='colour term of its colour' + (f" (g−i {cc['gi']:.2f})" if cc else ' (colour assumed)'))
         a.invert_yaxis(); a.set_xlabel('airmass'); a.set_ylabel('mag − median')
         a.set_title(f'{obs.label}: brightness against airmass'); a.legend(fontsize=8); a.grid(alpha=0.3)
         names.append(_save(fig, out, f'cand{n:02d}-airmass.png'))
@@ -1004,7 +1025,8 @@ def to_json(obs_list, items):
                           found_by=c['sources'], score=it['score'],
                           real=it['real'], new=it['new'],
                           evidence=[dict(sign=s, what=t, text=x, question=k) for s, t, x, k in _all_ev(it)],
-                          numbers={p[0].label: p[5] for p in it['per_obs']}))
+                          numbers={p[0].label: {k: v for k, v in p[5].items() if not k.startswith('_')}
+                                   for p in it['per_obs']}))
     return dict(schema='asarina-evidence/1', trigger=obs_list[0].trig, observations=obs, candidates=cands)
 
 
@@ -1054,11 +1076,15 @@ def write_cand_page(out, it):
     h.append("</table>")
     h += [f"<p><img src='{cu}'></p>" for cu in it['cuts']] or ["<p class=z>calibrated frames not kept: no cutouts</p>"]
     pl = it['plots']
-    h.append(f"<p><img src='{pl[0]}' style='width:100%'></p><div class=grid>")
-    h += [f"<img src='{p}'>" for p in pl[1:]]
+    wide = [p for p in pl if p.endswith(('-lc.png', '-var.png'))]
+    h += [f"<p><img src='{p}' style='width:100%'></p>" for p in wide]
+    h.append("<div class=grid>")
+    h += [f"<img src='{p}'>" for p in pl if p not in wide]
     h.append("</div><h3>numbers</h3><table>")
     for o, rows, field, gi, ev, num in it['per_obs']:
         for k, v in num.items():
+            if k.startswith('_'):
+                continue
             h.append(f"<tr><td>{html.escape(o.label)}</td><td>{html.escape(k)}</td><td><code>{html.escape(json.dumps(v, default=lambda x: _f(x, 4)))}</code></td></tr>")
     h.append("</table></body></html>")
     with open(os.path.join(out, f"cand{it['n']:02d}.html"), 'w') as f:
