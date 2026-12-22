@@ -114,8 +114,11 @@ def scan():
                     tr = lists.get((r.get('site'), int(r.get('target')))) or {}
                 except (TypeError, ValueError):
                     tr = {}
-            if not tr.get('t0'):          # not a trigger (a kinseries of another target): no event
-                continue
+            if not tr.get('t0') and r.get('name'):     # trigweb's page of it knows (LL after the lists)
+                for k in KINDS:
+                    tr = (load(os.path.join(WEB, k, r['name'], 'trigweb.json'), {}) or {}).get('trigger') or {}
+                    if tr.get('t0'):
+                        break
             out[d] = dict(kind=kind, mtime=mt, site=r.get('site'), name=r.get('name'), status=r.get('status'),
                           object=r.get('object'), trigger=tr or None, t0=tr.get('t0'),
                           event=tr.get('name') or r.get('object'))
@@ -157,6 +160,8 @@ def events(obs):
         ev['obs'].append(d)
     out = {}
     for ev in evs:
+        if ev['t0'] is None:           # no T0 and no event of its name: not a trigger (A Cyg)
+            continue
         name = (ev['trigger'] or {}).get('name') or sorted(n for n in ev['names'] if n)[0] if any(ev['names']) else None
         slug = slug_of(ev['t0'], name)
         byk = {}
