@@ -483,7 +483,9 @@ def obs_evidence(c, obs, rows, field, gi_cand):
         # brightens towards the horizon against a calibration made of bluer stars; EP 261221, MCC 446
         # g-i 1.64: chi2/dof 4.3 -> 1.0); its uncertainty (the field's scatter about the relation) added
         m_raw, X_ok = m.copy(), np.isfinite(X)
-        if field.ok and field.cterm and np.isfinite(gi_cand) and X_ok.sum() >= 5:
+        # (only where the field's own airmass range measures its slopes: ORM over 1.23-1.28 gave -0.24 mag/airmass)
+        if field.ok and field.cterm and np.isfinite(gi_cand) and X_ok.sum() >= 5 and \
+                np.ptp(field.X[np.isfinite(field.X)]) >= CTERM_DX:
             pred = field.cterm['k'][0] * gi_cand + field.cterm['k'][1]
             dXm = np.where(X_ok, X - np.median(X[X_ok]), 0.0)
             m = m - pred * dXm
@@ -612,6 +614,7 @@ def global_evidence(c, obs_list):
 # ---------------------------------------------------------------- plots
 
 MK = {'frame': ('o', 4), 'single': ('.', 6), 'bin': ('s', 6), 'deep': ('D', 8)}
+CTERM_DX = 0.15  # airmass range over which the field's colour term is measured at all
 EXTENDED = 1.4   # FWHM against sources of its brightness above which it counts as extended
 ARCHIVE = 'https://alasky.cds.unistra.fr/hips-image-services/hips2fits'
 
