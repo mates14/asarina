@@ -112,16 +112,33 @@ def _span(cat, frames, first, count, t0):
 class Obs:
     """One observation (one telescope, one filter): its report, frames and every catalogue."""
 
-    def __init__(self, path):
+    def _relocate(self, p):
+        """A path recorded where the run was made, the run since moved (a rerun root renamed): the
+        same part under the run's present root (what precedes kin/obs/ in this observation's path)."""
+        if not p or os.path.exists(p) or '/kin/obs/' not in self.path:
+            return p
+        root = self.path.split('/kin/obs/')[0]
+        for mark in ('/kin/obs/', '/phdb/', '/tmp/', '/png/'):
+            if mark in p:
+                q = root + mark + p.split(mark, 1)[1]
+                if os.path.exists(q) or os.path.exists(q + '.fz'):
+                    return q
+        return p
+
+    def __init__(self, path, trig=None):
         from astropy.time import Time
         from astropy.table import Table
         self.path = path.rstrip('/')
         self.rep = _load(os.path.join(self.path, 'report', 'report.json'), {})
-        self.trig = self.rep.get('trigger') or {}
+        # a report without its trigger (a rerun before the trigger cache): the other observations'
+        self.trig = self.rep.get('trigger') or trig or {}
         self.t0 = Time(self.trig['t0'], format='isot', scale='utc').jd if self.trig.get('t0') else None
         self.frames = []
         for p in sorted(glob.glob(os.path.join(self.path, 'series', '*.json'))):
             r = _load(p)
+            if r:
+                for k in ('ecsv', 'fits', 'raw'):
+                    r[k] = self._relocate(r.get(k))
             if not r or not r.get('ecsv') or not os.path.exists(r['ecsv']):
                 continue
             try:
@@ -263,7 +280,11 @@ def atlas_gi(ra0, dec0, radius, ras, decs):
         from pyrt.catalog.catalog import Catalog
         cat = Catalog(ra=ra0, dec=dec0, width=radius, height=radius, mlim=19.0, catalog=Catalog.ATLAS)
         cra, cde = np.asarray(cat['radeg'], float), np.asarray(cat['decdeg'], float)
-        gi = np.asarray(cat['Sloan_g'], float) - np.asarray(cat['Sloan_i'], float)
+        g_, r_, i_ = (np.asarray(cat[k], float) for k in ('Sloan_g', 'Sloan_r', 'Sloan_i'))
+        gi = g_ - i_
+        # a colour no star has (r-i < -0.4 or g-r < -0.5: a bad band, a saturated or blended entry)
+        # is no colour: EP 261124a's flare star, a red dwarf of 127 mas/yr, g-r 1.22 but r-i -1.33
+        gi[(r_ - i_ < -0.4) | (g_ - r_ < -0.5)] = np.nan
     except Exception:
         return out
     if not len(cra):
@@ -957,7 +978,9 @@ def _all_ev(it):
 
 
 def build(paths, out):
-    obs_list = [o for o in (Obs(p) for p in paths) if o.frames or o.cats]
+    trig = next((t for t in (_load(os.path.join(p.rstrip('/'), 'report', 'report.json'), {}).get('trigger')
+                             for p in paths) if t), None)
+    obs_list = [o for o in (Obs(p, trig) for p in paths) if o.frames or o.cats]
     t0 = obs_list[0].t0
     for o in obs_list[1:]:      # one time axis: the first observation's T0
         if o.t0 and t0 and abs(o.t0 - t0) > 1e-7:
