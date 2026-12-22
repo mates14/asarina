@@ -1,40 +1,53 @@
 #!/usr/bin/env python3
-"""asarina-evidence: candidate-centred evidence pages of one trigger observation (prototype).
+"""asarina-evidence: candidate-centred evidence pages of a trigger (prototype).
 
-The report (report/report.json) is organised by the search steps.  This page is organised by the
-candidates: for each one it collects what speaks for and against it, from every single frame of
-the observation (series/*.json -> the frame's ECSV, its calibrated FITS):
+A candidate is a place on the sky, not the output of one method.  From one or more observations of
+the same trigger (filters, telescopes: their reports share T0), it gathers
 
-  - photometry in every frame, an upper limit where it is not detected, the report's bins over it;
-  - brightness against airmass, beside that of field stars of similar brightness: a red star
-    follows the airmass (colour term) where a fading source follows the time;
-  - the shape (FWHM over that of the stars in the same frame, ellipticity): a hot pixel or a
-    cosmic ray is far sharper than any star;
-  - position scatter against what its S/N allows: noise wanders;
-  - the fraction of frames deep enough to show it that do show it: noise is seen only sometimes;
-  - catalogues and the report's own rules (known, VSX, proper motion, colour, why demoted).
+  - the candidates of every method and step: the report's list and each step's afterglow.ecsv
+    (trails and deep objects); those within an association radius are one;
+  - every measurement there is at that place: single frames (the imgproc ECSV in phdb, the step's
+    deeper re-extraction of the frame), bins of every step, deep images; a limit where not seen;
+  - for and against, each with its numbers:
+      error box; which methods found it; seen where it should be (single frames and bins deep
+      enough to show it); position scatter against what its S/N and the field stars' astrometry
+      allow; fixed to the chip (pixel position holds while the sky position follows the field's
+      drift: a hot/RTS pixel); light in the brightest pixel against the stars'; light measured off
+      its position (a neighbour's light given to it); catalogues (the observation's known.ecsv,
+      VSX, proper motion); variability against a constant and against log t; the colour term:
+      only once the airmass range makes a colour term larger than the photometry resolves, the
+      time-only and colour-term-only descriptions are compared - the colour term fixed from the
+      field stars' slope against ATLAS g-i, no free parameter to trade with the time.
 
-Nothing here changes the report, its verdict, the web page or Telegram.
+Writes OUT/index.html, OUT/candNN.html (+ plots) and OUT/evidence.json: the whole collection in a
+form meant to be handed on (an AI drafting the GCN circular, later).  Nothing in the reports, their
+verdicts, the web pages or Telegram changes.
 
-  python3 -m asarina.pipeline.evidence OBSDIR [-o OUTDIR] [--max-cands N]
+  python3 -m asarina.pipeline.evidence OBSDIR [OBSDIR ...] -o OUTDIR
 """
 import argparse
 import glob
 import html
 import json
 import os
+import re
 import warnings
 
 import numpy as np
 
 warnings.filterwarnings('ignore')
 
-CUT = 18            # cutout half size (pixels)
-CUT_FRAMES = 10     # frames in the cutout strip
-MAX_CANDS = 12
+CUT = 18             # cutout half size [px]
+CUT_FRAMES = 10      # frames in the cutout strip
+ASSOC = 3.0          # [arcsec] candidates of different methods within this are one
+MAX_PER_STEP = 8     # afterglow.ecsv rows taken per step (by S)
+DC_UNKNOWN = 1.5     # [mag g-i] colour excess assumed for a candidate of unknown colour (an M dwarf)
+
+STEPCAT = re.compile(r'^(\d{14}-\d{3})-(.+)-([fk])(\d{3})b(\d+)\.ecsv$')
+DEEPCAT = re.compile(r'^(\d{14}-\d{3})-deep(\d+)\.ecsv$')
 
 
-# ---------------------------------------------------------------- data
+# ---------------------------------------------------------------- reading
 
 def _load(p, default=None):
     try:
@@ -44,131 +57,301 @@ def _load(p, default=None):
         return default
 
 
-def frames_of(obs):
-    """The observation's frames in time order: series/*.json records (stem, ecsv, fits, ...)."""
-    out = []
-    for p in sorted(glob.glob(os.path.join(obs, 'series', '*.json'))):
-        r = _load(p)
-        if not r or not r.get('ecsv'):
-            continue
-        if not os.path.exists(r['ecsv']):
-            # the step's per-frame catalogue as a stand-in
-            alt = glob.glob(os.path.join(obs, 'step*', f"{r.get('stem')}-*-f[0-9][0-9][0-9]b*.ecsv"))
-            if not alt:
-                continue
-            r['ecsv'] = sorted(alt)[0]
-        out.append(r)
-    return out
-
-
-def read_frame(rec, t0):
-    from astropy.table import Table
-    t = Table.read(rec['ecsv'], format='ascii.ecsv')
-    m = t.meta
-    exp = float(m.get('EXPTIME', rec.get('exptime', 0)) or 0)
-    jd = float(m['JD']) + exp / 2 / 86400
-    fl = np.asarray(t['FLAGS'])
-    fw = np.asarray(t['FWHM_IMAGE'], float)
-    mag = np.asarray(t['MAG_CALIB'], float)
-    err = np.asarray(t['MAGERR_CALIB'], float)
-    ok = (fl == 0) & (fw > 0) & np.isfinite(mag) & (err < 0.05)
-    return dict(
-        stem=rec['stem'], fits=rec.get('fits'), filter=str(m.get('FILTER', rec.get('filter'))),
-        jd=jd, t=(jd - t0) * 86400 if t0 else None, exptime=exp,
-        airmass=float(m.get('AIRMASS', np.nan) or np.nan),
-        lim=float(m.get('MAGLIMIT', np.nan) or np.nan),
-        pix=abs(float(m.get('PIXEL', 0) or 0)) or None,
-        fwhm_star=float(np.nanmedian(fw[ok])) if ok.sum() >= 5 else np.nan,
-        ra=np.asarray(t['ALPHA_J2000'], float), dec=np.asarray(t['DELTA_J2000'], float),
-        mag=mag, err=err, fwhm=fw, ell=np.asarray(t['ELLIPTICITY'], float), flags=fl,
-        x=np.asarray(t['X_IMAGE'], float), y=np.asarray(t['Y_IMAGE'], float))
+def _f(x, nd=3):
+    try:
+        x = float(x)
+        return round(x, nd) if np.isfinite(x) else None
+    except Exception:
+        return None
 
 
 def _xy(ra, dec, ra0, dec0):
-    """Tangent-plane offsets (arcsec)."""
-    return (np.asarray(ra) - ra0) * np.cos(np.radians(dec0)) * 3600, (np.asarray(dec) - dec0) * 3600
+    """Tangent-plane offsets [arcsec]."""
+    return (np.asarray(ra, float) - ra0) * np.cos(np.radians(dec0)) * 3600, (np.asarray(dec, float) - dec0) * 3600
 
 
-def candidate_rows(c, frames):
-    """The candidate in every frame: a detection (mag, err, shape, offset) or the frame's limit."""
-    rows = []
-    for f in frames:
-        pix = f['pix'] or 1.0
-        r = max(3.0, 2.0 * pix)
-        dx, dy = _xy(f['ra'], f['dec'], c['ra'], c['dec'])
-        d = np.hypot(dx, dy)
-        row = dict(stem=f['stem'], t=f['t'], jd=f['jd'], airmass=f['airmass'], lim=f['lim'],
-                   fwhm_star=f['fwhm_star'], pix=pix, det=False)
-        if len(d):
-            i = int(np.argmin(d))
-            if d[i] <= r and np.isfinite(f['mag'][i]):
-                row.update(det=True, mag=float(f['mag'][i]), err=float(f['err'][i]),
-                           fwhm=float(f['fwhm'][i]), ell=float(f['ell'][i]), flags=int(f['flags'][i]),
-                           dx=float(dx[i]), dy=float(dy[i]), x=float(f['x'][i]), y=float(f['y'][i]),
-                           sharp=float(f['fwhm'][i] / f['fwhm_star']) if f['fwhm_star'] > 0 else np.nan)
-        rows.append(row)
-    return rows
+def read_cat(path, kind):
+    """One catalogue: arrays and the meta that matters."""
+    from astropy.table import Table
+    t = Table.read(path, format='ascii.ecsv')
+    if 'FORCED' in t.colnames:
+        t = t[~np.asarray(t['FORCED'], bool)]
+    m = t.meta
+    fl = np.asarray(t['FLAGS']) if 'FLAGS' in t.colnames else np.zeros(len(t), int)
+    fw = np.asarray(t['FWHM_IMAGE'], float) if 'FWHM_IMAGE' in t.colnames else np.full(len(t), np.nan)
+    mag = np.asarray(np.ma.filled(t['MAG_CALIB'], np.nan), float)
+    err = np.asarray(np.ma.filled(t['MAGERR_CALIB'], np.nan), float)
+    ok = (fl == 0) & (fw > 0) & np.isfinite(mag) & (err < 0.05)
+    nan = np.full(len(t), np.nan)
+    return dict(path=path, kind=kind, n=1, jd0=float(m.get('JD', np.nan)), exptime=float(m.get('EXPTIME', 0) or 0),
+                airmass=float(m.get('AIRMASS', np.nan) or np.nan), filter=str(m.get('FILTER', '')),
+                lim=float(m.get('MAGLIMIT', np.nan) or np.nan), pix=abs(float(m.get('PIXEL', 0) or 0)) or 1.0,
+                fwhm_star=float(np.nanmedian(fw[ok])) if ok.sum() >= 5 else float(m.get('FWHM', np.nan) or np.nan),
+                ra=np.asarray(t['ALPHA_J2000'], float), dec=np.asarray(t['DELTA_J2000'], float),
+                mag=mag, err=err, fwhm=fw, flags=fl,
+                ell=np.asarray(t['ELLIPTICITY'], float) if 'ELLIPTICITY' in t.colnames else nan,
+                x=np.asarray(t['X_IMAGE'], float) if 'X_IMAGE' in t.colnames else nan,
+                y=np.asarray(t['Y_IMAGE'], float) if 'Y_IMAGE' in t.colnames else nan)
 
 
-def field_stars(frames, ra0, dec0, nmin=0.7):
-    """Field stars seen in at least nmin of the frames: their magnitude per frame (NaN if not seen)."""
-    from scipy.spatial import cKDTree
-    ref = max(frames, key=lambda f: np.isfinite(f['mag']).sum())
-    ok = (ref['flags'] == 0) & np.isfinite(ref['mag']) & (ref['err'] < 0.1)
-    rra, rde = ref['ra'][ok], ref['dec'][ok]
-    rx, ry = _xy(rra, rde, ra0, dec0)
-    M = np.full((len(rra), len(frames)), np.nan)
-    P = np.full((len(rra), len(frames), 2), np.nan)
-    tree = cKDTree(np.c_[rx, ry])
-    for j, f in enumerate(frames):
-        g = (f['flags'] == 0) & np.isfinite(f['mag'])
-        x, y = _xy(f['ra'][g], f['dec'][g], ra0, dec0)
-        if not len(x):
-            continue
-        d, i = tree.query(np.c_[x, y], distance_upper_bound=max(3.0, 1.5 * (f['pix'] or 1)))
-        hit = np.isfinite(d)
-        M[i[hit], j] = f['mag'][g][hit]
-        P[i[hit], j, 0] = x[hit] - rx[i[hit]]
-        P[i[hit], j, 1] = y[hit] - ry[i[hit]]
-    keep = np.isfinite(M).mean(axis=1) >= nmin
-    return rra[keep], rde[keep], M[keep], P[keep]
+def _span(cat, frames, first, count, t0):
+    """Time span [s from T0] and mean airmass of a step catalogue from the frames it holds."""
+    if first is not None and first + count - 1 < len(frames):
+        fs = frames[first:first + count]
+        cat['t1'], cat['t2'] = fs[0]['t1'], fs[-1]['t2']
+        cat['airmass'] = float(np.nanmean([f['airmass'] for f in fs]))
+    elif np.isfinite(cat['jd0']):
+        cat['t1'] = (cat['jd0'] - t0) * 86400
+        cat['t2'] = cat['t1'] + cat['exptime']
+    else:
+        cat['t1'] = cat['t2'] = None
+    cat['t'] = float(np.sqrt(max(cat['t1'], 1) * max(cat['t2'], 1))) if cat['t1'] is not None else None
+    cat['n'] = count
 
 
-def airmass_slopes(M, X):
-    """d(mag)/d(airmass) of each star, its magnitude relative to its median."""
-    s = np.full(len(M), np.nan)
-    for k, m in enumerate(M):
-        g = np.isfinite(m) & np.isfinite(X)
-        if g.sum() >= 5 and np.ptp(X[g]) > 0.03:
-            s[k] = np.polyfit(X[g], m[g] - np.median(m[g]), 1)[0]
-    return s
+class Obs:
+    """One observation (one telescope, one filter): its report, frames and every catalogue."""
+
+    def __init__(self, path):
+        from astropy.time import Time
+        from astropy.table import Table
+        self.path = path.rstrip('/')
+        self.rep = _load(os.path.join(self.path, 'report', 'report.json'), {})
+        self.trig = self.rep.get('trigger') or {}
+        self.t0 = Time(self.trig['t0'], format='isot', scale='utc').jd if self.trig.get('t0') else None
+        self.frames = []
+        for p in sorted(glob.glob(os.path.join(self.path, 'series', '*.json'))):
+            r = _load(p)
+            if not r or not r.get('ecsv') or not os.path.exists(r['ecsv']):
+                continue
+            try:
+                c = read_cat(r['ecsv'], 'frame')
+            except Exception:
+                continue
+            c['stem'], c['fits'] = r['stem'], r.get('fits')
+            self.frames.append(c)
+        if self.t0 is None and self.frames:
+            self.t0 = self.frames[0]['jd0']
+        for c in self.frames:
+            c['t1'] = (c['jd0'] - self.t0) * 86400
+            c['t2'] = c['t1'] + c['exptime']
+            c['t'] = (c['t1'] + c['t2']) / 2
+        self.site = self.rep.get('site') or '?'
+        self.filter = self.rep.get('filter') or (self.frames[0]['filter'] if self.frames else '?')
+        self.label = f"{self.site} {self.filter}"
+        # step catalogues: single frames re-extracted (b1), bins, deep images; each file once
+        self.cats, seen = [], set()
+        for p in sorted(glob.glob(os.path.join(self.path, 'step*', '*.ecsv'))):
+            b = os.path.basename(p)
+            m, d = STEPCAT.match(b), DEEPCAT.match(b)
+            if b in seen or not (m or d):
+                continue
+            try:
+                if m:
+                    first, count = int(m.group(4)), int(m.group(5))
+                    c = read_cat(p, 'single' if count == 1 else 'bin')
+                    c['first'] = first
+                else:
+                    first, count = 0, int(d.group(2))
+                    c = read_cat(p, 'deep')
+                _span(c, self.frames, first, count, self.t0)
+                if c['kind'] == 'single' and first < len(self.frames):
+                    c['stem'] = self.frames[first]['stem']
+                self.cats.append(c)
+                seen.add(b)
+            except Exception:
+                continue
+        try:
+            k = Table.read(os.path.join(self.path, 'known.ecsv'), format='ascii.ecsv')
+            self.known = (np.asarray(k['RA'], float), np.asarray(k['DEC'], float), np.asarray(k['MAG'], float),
+                          np.asarray(k['SRC']).astype(str))
+        except Exception:
+            self.known = None
+
+    def shift_time(self, sec):
+        for c in self.frames + self.cats:
+            for k in ('t', 't1', 't2'):
+                if c.get(k) is not None:
+                    c[k] += sec
+
+    def candidates(self):
+        """(ra, dec, source, info) of every method and step."""
+        from astropy.table import Table
+        out = []
+        for c in self.rep.get('candidates') or []:
+            out.append((c['ra'], c['dec'], f"{self.label}: report {c.get('kind')} {c.get('cls')} step {c.get('step')}", c))
+        for p in sorted(glob.glob(os.path.join(self.path, 'step*', 'afterglow.ecsv'))):
+            k = os.path.basename(os.path.dirname(p))
+            try:
+                t = Table.read(p, format='ascii.ecsv')
+            except Exception:
+                continue
+            if 'S' in t.colnames:
+                t.sort('S', reverse=True)
+            for r in t[:MAX_PER_STEP]:
+                mot = float(r['MOTION'])
+                how = 'deep object' if mot == 0 else f'trail, motion {mot:.1f}σ'
+                out.append((float(r['RA']), float(r['DEC']),
+                            f"{self.label}: afterglow {k} {r['CLASS']} S={float(r['S']):.1f} ({how})",
+                            dict(mag_mean=_f(r['MAG_MEAN']), motion=_f(mot, 2))))
+        return out
 
 
-def catalog_colours(ra0, dec0, radius, ras, decs):
-    """ATLAS g-i of the given stars (NaN where not matched or no catalogue)."""
+# ---------------------------------------------------------------- candidates and measurements
+
+def associate(cands, radius=ASSOC):
+    """Candidates within radius of each other are one: [dict(ra, dec, sources, infos)]."""
+    n = len(cands)
+    parent = list(range(n))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    ra = np.array([c[0] for c in cands]); de = np.array([c[1] for c in cands])
+    for i in range(n):
+        d = np.hypot((ra - ra[i]) * np.cos(np.radians(de[i])), de - de[i]) * 3600
+        for j in np.flatnonzero(d < radius):
+            parent[root(j)] = root(i)
+    groups = {}
+    for i in range(n):
+        groups.setdefault(root(i), []).append(i)
+    out = []
+    for g in groups.values():
+        rep = [i for i in g if ': report ' in cands[i][2]]
+        i0 = rep[0] if rep else g[0]
+        out.append(dict(ra=cands[i0][0], dec=cands[i0][1], sources=[cands[i][2] for i in g],
+                        infos=[cands[i][3] for i in g]))
+    return out
+
+
+def measure(c, cat):
+    """The candidate in one catalogue: a detection within 0.7 FWHM (>= 2"), else the limit; and the
+    nearest source within 3 FWHM (whose light a search at this place may have measured)."""
+    fwa = (cat['fwhm_star'] if np.isfinite(cat['fwhm_star']) else 3) * cat['pix']
+    r = max(2.0, 0.7 * fwa)
+    dx, dy = _xy(cat['ra'], cat['dec'], c['ra'], c['dec'])
+    d = np.hypot(dx, dy)
+    row = dict(kind=cat['kind'], t=cat.get('t'), t1=cat.get('t1'), t2=cat.get('t2'), airmass=cat['airmass'],
+               lim=cat['lim'], n=cat['n'], pix=cat['pix'], fwhm_star=cat['fwhm_star'], det=False,
+               stem=cat.get('stem'))
+    if len(d):
+        i = int(np.argmin(d))
+        if d[i] <= 3 * fwa and np.isfinite(cat['mag'][i]):
+            row['near'] = dict(dist=float(d[i]), mag=float(cat['mag'][i]))
+        if d[i] <= r and np.isfinite(cat['mag'][i]):
+            row.update(det=True, mag=float(cat['mag'][i]), err=float(cat['err'][i]), fwhm=float(cat['fwhm'][i]),
+                       ell=float(cat['ell'][i]), flags=int(cat['flags'][i]), dx=float(dx[i]), dy=float(dy[i]),
+                       x=float(cat['x'][i]), y=float(cat['y'][i]),
+                       sharp=float(cat['fwhm'][i] / _fwhm_at(cat, cat['mag'][i])))
+    return row
+
+
+def _fwhm_at(cat, mag):
+    """Median FWHM of clean sources within 0.75 mag of mag (a faint image is widened by its noise)."""
+    g = (cat['flags'] == 0) & (cat['fwhm'] > 0) & (np.abs(cat['mag'] - mag) < 0.75)
+    return float(np.median(cat['fwhm'][g])) if g.sum() >= 5 else cat['fwhm_star']
+
+
+# ---------------------------------------------------------------- field stars
+
+def atlas_gi(ra0, dec0, radius, ras, decs):
+    """ATLAS g-i at the given places (NaN where none)."""
     out = np.full(len(ras), np.nan)
     try:
         from pyrt.catalog.catalog import Catalog
         cat = Catalog(ra=ra0, dec=dec0, width=radius, height=radius, mlim=19.0, catalog=Catalog.ATLAS)
-        cra = np.asarray(cat['radeg'], float)
-        cde = np.asarray(cat['decdeg'], float)
+        cra, cde = np.asarray(cat['radeg'], float), np.asarray(cat['decdeg'], float)
         gi = np.asarray(cat['Sloan_g'], float) - np.asarray(cat['Sloan_i'], float)
     except Exception:
         return out
+    if not len(cra):
+        return out
     from scipy.spatial import cKDTree
     cx, cy = _xy(cra, cde, ra0, dec0)
-    tree = cKDTree(np.c_[cx, cy])
     x, y = _xy(ras, decs, ra0, dec0)
-    d, i = tree.query(np.c_[x, y], distance_upper_bound=2.5)
+    d, i = cKDTree(np.c_[cx, cy]).query(np.c_[x, y], distance_upper_bound=2.5)
     hit = np.isfinite(d)
     out[hit] = gi[i[hit]]
     return out
 
 
-def concentration(c, frames, recs, nmax=8, nstar=30):
-    """The fraction of the light within 2 px that falls in the brightest pixel, the candidate's and
-    the median of field stars of the same frames (calibrated FITS; None if not kept).  A star image
-    spreads over several pixels, a hot pixel or a cosmic ray puts most of its light in one."""
+class Field:
+    """Per observation: field-star astrometric scatter by brightness, airmass slopes, colour term."""
+
+    def __init__(self, obs, nmin=0.7):
+        from scipy.spatial import cKDTree
+        frames = obs.frames
+        self.ok = len(frames) >= 5
+        self.cterm = None
+        if not self.ok:
+            return
+        ra0 = obs.trig.get('ra', float(np.median(frames[0]['ra'])))
+        dec0 = obs.trig.get('dec', float(np.median(frames[0]['dec'])))
+        ref = max(frames, key=lambda f: np.isfinite(f['mag']).sum())
+        ok = (ref['flags'] == 0) & np.isfinite(ref['mag']) & (ref['err'] < 0.1)
+        rra, rde = ref['ra'][ok], ref['dec'][ok]
+        rx, ry = _xy(rra, rde, ra0, dec0)
+        M = np.full((len(rra), len(frames)), np.nan)
+        P = np.full((len(rra), len(frames), 2), np.nan)
+        tree = cKDTree(np.c_[rx, ry])
+        for j, f in enumerate(frames):
+            g = (f['flags'] == 0) & np.isfinite(f['mag'])
+            x, y = _xy(f['ra'][g], f['dec'][g], ra0, dec0)
+            if not len(x):
+                continue
+            d, i = tree.query(np.c_[x, y], distance_upper_bound=max(3.0, 1.5 * f['pix']))
+            hit = np.isfinite(d)
+            M[i[hit], j] = f['mag'][g][hit]
+            P[i[hit], j, 0] = x[hit] - rx[i[hit]]
+            P[i[hit], j, 1] = y[hit] - ry[i[hit]]
+        keep = np.isfinite(M).mean(axis=1) >= nmin
+        self.ra, self.dec, M, P = rra[keep], rde[keep], M[keep], P[keep]
+        self.mag = np.nanmedian(M, axis=1)
+        self.pscat = np.array([np.hypot(np.nanstd(p[:, 0]), np.nanstd(p[:, 1])) for p in P])
+        self.X = np.array([f['airmass'] for f in frames])
+        self.dm = M - self.mag[:, None]
+        self.slope = np.full(len(M), np.nan)
+        for k, m in enumerate(M):
+            g = np.isfinite(m) & np.isfinite(self.X)
+            if g.sum() >= 5 and np.ptp(self.X[g]) > 0.02:
+                self.slope[k] = np.polyfit(self.X[g], m[g] - np.median(m[g]), 1)[0]
+        rad = float(np.max(np.hypot(*_xy(self.ra, self.dec, ra0, dec0))) / 3600 * 1.1) if len(self.ra) else 0.3
+        self.gi = atlas_gi(ra0, dec0, rad, self.ra, self.dec)
+        g = np.isfinite(self.slope) & np.isfinite(self.gi)
+        if g.sum() >= 15:
+            k = np.polyfit(self.gi[g], self.slope[g], 1)
+            res = self.slope[g] - np.polyval(k, self.gi[g])
+            self.cterm = dict(k=[float(k[0]), float(k[1])], sigma=float(1.4826 * np.median(np.abs(res))),
+                              gi_med=float(np.median(self.gi[g])))
+
+    def scatter_at(self, mag):
+        if not self.ok or not len(self.pscat) or mag is None:
+            return None
+        near = np.abs(self.mag - mag) < 1.0
+        return float(np.nanmedian(self.pscat[near])) if near.sum() >= 5 else float(np.nanmedian(self.pscat))
+
+
+# ---------------------------------------------------------------- evidence
+
+def _wfit(x, y, e):
+    w = 1 / np.maximum(e, 0.005) ** 2
+    A = np.c_[np.ones_like(x), x]
+    C = np.linalg.inv(A.T @ (A * w[:, None]))
+    p = C @ (A.T @ (w * y))
+    return p, np.sqrt(np.diag(C))
+
+
+def _chi(m, e):
+    w = 1 / np.maximum(e, 0.005) ** 2
+    mu = np.sum(w * m) / np.sum(w)
+    return float(np.sum(w * (m - mu) ** 2) / max(len(m) - 1, 1))
+
+
+def concentration(c, obs, nmax=8, nstar=30):
+    """Light in the brightest pixel over that within 2 px: the candidate's and the field stars' median
+    (in the calibrated frames, where kept)."""
     from astropy.io import fits
     from astropy.wcs import WCS
 
@@ -181,18 +364,15 @@ def concentration(c, frames, recs, nmax=8, nstar=30):
         core = box[2:7, 2:7] - bg
         tot = core.sum()
         return float(core.max() / tot) if tot > 0 else np.nan
-
-    idx = [i for i, r in enumerate(recs) if r.get('fits') and os.path.exists(r['fits'])]
-    if not idx:
+    fs = [f for f in obs.frames if f.get('fits') and os.path.exists(f['fits'])]
+    if not fs:
         return None
-    idx = [idx[k] for k in np.unique(np.linspace(0, len(idx) - 1, min(nmax, len(idx))).astype(int))]
+    fs = [fs[k] for k in np.unique(np.linspace(0, len(fs) - 1, min(nmax, len(fs))).astype(int))]
     cf, sf = [], []
-    for i in idx:
-        f = frames[i]
+    for f in fs:
         try:
-            d = fits.getdata(recs[i]['fits']).astype(float)
-            hdr = fits.getheader(recs[i]['fits'])
-            x, y = WCS(hdr).all_world2pix(c['ra'], c['dec'], 0)
+            d = fits.getdata(f['fits']).astype(float)
+            x, y = WCS(fits.getheader(f['fits'])).all_world2pix(c['ra'], c['dec'], 0)
         except Exception:
             continue
         v = frac(d, float(x), float(y))
@@ -200,9 +380,8 @@ def concentration(c, frames, recs, nmax=8, nstar=30):
             continue
         cf.append(v)
         ok = (f['flags'] == 0) & np.isfinite(f['mag']) & (f['err'] < 0.03)
-        o = np.argsort(f['mag'][ok])[len(np.flatnonzero(ok)) // 5:][:nstar]
-        xs, ys = f['x'][ok][o] - 1, f['y'][ok][o] - 1
-        st = [frac(d, a, b) for a, b in zip(xs, ys)]
+        o = np.argsort(f['mag'][ok])[np.sum(ok) // 5:][:nstar]
+        st = [frac(d, a - 1, b - 1) for a, b in zip(f['x'][ok][o], f['y'][ok][o])]
         st = [q for q in st if np.isfinite(q)]
         if st:
             sf.append(float(np.median(st)))
@@ -211,274 +390,289 @@ def concentration(c, frames, recs, nmax=8, nstar=30):
     return float(np.median(cf)), float(np.median(sf)), len(cf)
 
 
-# ---------------------------------------------------------------- evidence
-
-def _wfit(x, y, e):
-    w = 1 / np.maximum(e, 0.01) ** 2
-    A = np.c_[np.ones_like(x), x]
-    C = np.linalg.inv(A.T @ (A * w[:, None]))
-    p = C @ (A.T @ (w * y))
-    return p, np.sqrt(np.diag(C))
-
-
-def evidence(c, rows, field, slopes, colours, cand_colour, fmag=None, pscat=None, conc=None):
-    """[(sign, title, text)] sign: +1 for, -1 against, 0 neutral; and the numbers behind them."""
+def obs_evidence(c, obs, rows, field, gi_cand):
+    """For and against from one observation: [(sign, title, text)], numbers."""
     ev, num = [], {}
+    L = obs.label
     det = [r for r in rows if r['det']]
-    ref = c.get('mag_mean') or (np.median([r['mag'] for r in det]) if det else None)
-
-    # in the error box
-    db = c.get('dist_box')
-    if db is not None:
-        num['dist_box'] = db
-        ev.append((1 if db <= 1 else (0 if db <= 2 else -1), 'error box',
-                   f"{c.get('dist_arcmin')}′ from the position, {db} error-box radii"))
+    ref = float(np.median([r['mag'] for r in det])) if det else None
+    num['detected'] = {k: [sum(r['det'] for r in rows if r['kind'] == k), sum(r['kind'] == k for r in rows)]
+                       for k in ('frame', 'single', 'bin', 'deep')}
 
     # seen where it should be
+    found_here = any(src.startswith(L + ':') for src in c['sources'])
     if ref is not None:
-        deep = [r for r in rows if np.isfinite(r['lim']) and r['lim'] > ref + 0.5]
-        if deep:
-            seen = sum(r['det'] for r in deep) / len(deep)
-            num['seen_frac'] = round(seen, 2)
-            ev.append((1 if seen >= 0.8 else (-1 if seen < 0.5 else 0), 'seen in single frames',
-                       f"in {sum(r['det'] for r in deep)} of {len(deep)} frames whose limit is deeper "
-                       f"than its {ref:.2f} + 0.5 mag" + (' – noise or a stack artefact?' if seen < 0.5 else '')))
-        else:
-            ev.append((0, 'seen in single frames',
-                       f"no single frame reaches {ref:.2f} + 0.5 mag: only the stacks can show it"))
+        parts, sign = [], None
+        for kind, name in (('single', 'frames re-extracted'), ('frame', 'frames'), ('bin', 'bins')):
+            deep = [r for r in rows if r['kind'] == kind and np.isfinite(r['lim']) and r['lim'] > ref + 0.5]
+            if len(deep) >= 3:
+                s = sum(r['det'] for r in deep)
+                parts.append(f"{s}/{len(deep)} {name}")
+                if sign is None:      # the deepest kind of single measurement decides
+                    sign = 1 if s >= 0.8 * len(deep) else (-1 if s < 0.5 * len(deep) else 0)
+        if parts:
+            ev.append((sign, f'{L}: seen', f"where deep enough to show its {ref:.2f} (+0.5): " + ', '.join(parts)
+                       + (' – noise or a stack artefact?' if sign < 0 else ''), 'real'))
+    elif found_here:
+        n = num['detected']
+        ev.append((-1, f'{L}: seen', f"found here, but at its place nothing in {n['frame'][1]} frames, "
+                                     f"{n['bin'][1]} bins, {n['deep'][1]} deep images", 'real'))
+    else:
+        n = num['detected']
+        ev.append((0, f'{L}: seen', f"not detected ({n['frame'][1]} frames, {n['bin'][1]} bins, "
+                                    f"{n['deep'][1]} deep images; limits on the photometry plot)", 'info'))
+
+    # position: chi2 against S/N and the field's astrometry; fixed to the chip
+    sd = [r for r in det if r['kind'] in ('frame', 'single')]
+    if len(sd) >= 4:
+        dx = np.array([r['dx'] for r in sd]); dy = np.array([r['dy'] for r in sd])
+        ast = max(field.scatter_at(ref) or 0.1, 0.05) / np.sqrt(2)
+        sig = np.array([np.hypot(0.7 * r['fwhm'] * r['pix'] * max(r['err'], 0.002) / 1.0857, ast) for r in sd])
+        w = 1 / sig ** 2
+        chi = float((np.sum(w * (dx - np.sum(w * dx) / np.sum(w)) ** 2) + np.sum(w * (dy - np.sum(w * dy) / np.sum(w)) ** 2))
+                    / max(2 * len(sd) - 2, 1))
+        sc = float(np.hypot(np.std(dx), np.std(dy)))
+        num['position'] = dict(scatter=_f(sc, 2), expected=_f(float(np.median(sig)) * np.sqrt(2), 2), chi2=_f(chi, 1))
+        ev.append((-1 if chi > 5 else (1 if chi < 2 else 0), f'{L}: position',
+                   f"scatter {sc:.2f}″ over {len(sd)} frames, χ²/dof {chi:.1f} against its S/N and the "
+                   f"field's astrometry ({np.median(sig) * np.sqrt(2):.2f}″)" + (': it wanders' if chi > 5 else ''), 'real'))
+        ph = [r for r in sd if r['kind'] == 'frame' and np.isfinite(r['x'])]
+        if len(ph) >= 4:
+            s_pix = float(np.hypot(np.std([r['x'] for r in ph]), np.std([r['y'] for r in ph]))) * ph[0]['pix']
+            s_sky = float(np.hypot(np.std([r['dx'] for r in ph]), np.std([r['dy'] for r in ph])))
+            num['chip'] = dict(pixel=_f(s_pix, 2), sky=_f(s_sky, 2))
+            if s_sky > 0.5 and s_pix < s_sky / 3:
+                ev.append((-1, f'{L}: fixed to the chip', f"its pixel position scatters {s_pix:.2f}″, its sky position "
+                           f"{s_sky:.2f}″ with the field's drift: a detector defect (hot/RTS pixel)", 'real'))
+
+    # light measured off its position
+    nr = [r['near'] for r in rows if r.get('near') and not r['det'] and r['kind'] in ('frame', 'single')]
+    if found_here and len(nr) >= 3 and len(nr) > len(sd):
+        dd = float(np.median([n['dist'] for n in nr])); mm = float(np.median([n['mag'] for n in nr]))
+        num['neighbour'] = dict(dist=_f(dd, 1), mag=_f(mm, 2), n=len(nr))
+        ev.append((-1, f'{L}: neighbour', f"in {len(nr)} single frames nothing at its place, a source of {mm:.2f} mag "
+                                          f"{dd:.1f}″ away: its light may be the neighbour's", 'real'))
 
     # shape
-    sh = [r['sharp'] for r in det if np.isfinite(r.get('sharp', np.nan))]
+    sh = [r['sharp'] for r in sd if np.isfinite(r.get('sharp', np.nan))]
     if len(sh) >= 3:
         s = float(np.median(sh))
-        num['sharpness'] = round(s, 2)
-        ell = float(np.median([r['ell'] for r in det]))
-        num['ellipticity'] = round(ell, 2)
-        if s < 0.7:
-            ev.append((-1, 'shape', f"FWHM {s:.2f}× that of the stars ({len(sh)} frames): a hot pixel, "
-                                    f"cosmic ray or other defect"))
-        elif s > 1.6:
-            ev.append((-1, 'shape', f"FWHM {s:.2f}× that of the stars: extended, a blend or a ghost"))
-        else:
-            ev.append((1, 'shape', f"FWHM {s:.2f}× that of the stars, ellipticity {ell:.2f}: star-like"))
-    if c.get('sharpness') is not None:
-        num['sharpness_report'] = c['sharpness']
-    if conc:
-        cc_, st_, n_ = conc
-        num['peak_fraction'] = [round(cc_, 2), round(st_, 2)]
-        if cc_ > 1.8 * st_:
-            ev.append((-1, 'concentration', f"{cc_:.2f} of its light in the brightest pixel, stars of the frames "
-                                            f"{st_:.2f} ({n_} frames): a single-pixel event, not a star image"))
-        else:
-            ev.append((1 if cc_ < 1.3 * st_ else 0, 'concentration',
-                       f"{cc_:.2f} of its light in the brightest pixel, stars {st_:.2f} ({n_} frames)"))
+        num['fwhm_ratio'] = _f(s, 2)
+        if not 0.6 <= s <= 1.6:
+            ev.append((-1, f'{L}: width', f"FWHM {s:.2f}× that of sources of its brightness in the single frames", 'real'))
+    co = concentration(c, obs) if len(sd) >= 3 else None
+    if co:
+        num['peak_fraction'] = [_f(co[0], 2), _f(co[1], 2)]
+        bad = co[0] > 1.8 * co[1]
+        ev.append((-1 if bad else 1, f'{L}: concentration',
+                   f"{co[0]:.2f} of its light in the brightest pixel, stars {co[1]:.2f} ({co[2]} frames)"
+                   + (': a single-pixel event, not a star image' if bad else ''), 'real'))
 
-    # position
-    if len(det) >= 3:
-        dx = np.array([r['dx'] for r in det]); dy = np.array([r['dy'] for r in det])
-        sc = float(np.hypot(np.std(dx), np.std(dy)))
-        exp_ = float(np.median([0.7 * (r['fwhm'] * r['pix']) * max(r['err'], 0.003) / 1.0857 for r in det])) * np.sqrt(2)
-        mref = np.median([r['mag'] for r in det])
-        if fmag is not None and pscat is not None and len(pscat):
-            near = np.abs(fmag - mref) < 1.0
-            if near.sum() >= 5:
-                exp_ = max(exp_, float(np.nanmedian(pscat[near])))
-        # fixed to the chip: the pixel position holds while the sky position follows the field's drift
-        px = np.array([r['x'] for r in det]); py = np.array([r['y'] for r in det])
-        pix = float(np.median([r['pix'] for r in det]))
-        s_pix = float(np.hypot(np.std(px), np.std(py))) * pix
-        if sc > 3 * max(exp_, 0.1) and s_pix < sc / 3:
-            num['chip_fixed'] = [round(s_pix, 2), round(sc, 2)]
-            ev.append((-1, 'fixed to the chip', f"its pixel position scatters {s_pix:.2f}″ while its sky "
-                       f"position wanders {sc:.2f}″ with the field: a detector defect (hot/RTS pixel)"))
-        num['pos_scatter'] = round(sc, 2)
-        num['pos_expected'] = round(exp_, 2)
-        q = sc / max(exp_, 0.05)
-        ev.append((-1 if q > 3 else (1 if q < 1.5 else 0), 'position',
-                   f"scatter {sc:.2f}″ over {len(det)} frames, {q:.1f}× what its S/N allows ({exp_:.2f}″)"))
-
-    # brightness change: time against airmass
-    if len(det) >= 5:
-        t = np.array([r['t'] for r in det], float)
-        m = np.array([r['mag'] for r in det]); e = np.array([r['err'] for r in det])
-        X = np.array([r['airmass'] for r in det])
-        w = 1 / np.maximum(e, 0.005) ** 2
-        mu = np.sum(w * m) / np.sum(w)
-        chi = float(np.sum(w * (m - mu) ** 2) / max(len(m) - 1, 1))
-        num['chi2_const'] = round(chi, 2)
+    # variability and the colour term (single frames if they show it, else bins)
+    pts = sd if len(sd) >= 5 else [r for r in det if r['kind'] == 'bin']
+    if len(pts) >= 5:
+        t = np.array([r['t'] for r in pts], float); m = np.array([r['mag'] for r in pts])
+        e = np.hypot(np.array([r['err'] for r in pts]), 0.005); X = np.array([r['airmass'] for r in pts])
+        chi = _chi(m, e)
         lt = np.log10(np.maximum(t, 1))
-        if np.ptp(lt) > 0.05:
-            (a, b), (ea, eb) = _wfit(lt, m, np.sqrt(e ** 2 + 0.005 ** 2))
-            num['mag_per_dex'] = [round(b, 3), round(eb, 3)]
-            z = b / eb if eb > 0 else 0
-            ev.append((1 if (chi > 3 and abs(z) > 3) else (0 if chi > 3 else -1), 'variability',
-                       f"χ²/dof {chi:.1f} against a constant; {b:+.3f} ± {eb:.3f} mag per dex of time"
-                       + (' (fading)' if z > 3 else ' (rising)' if z < -3 else '')))
-        if np.ptp(X) > 0.03:
-            (_, sx), (_, esx) = _wfit(X, m, np.sqrt(e ** 2 + 0.005 ** 2))
-            num['mag_per_airmass'] = [round(sx, 3), round(esx, 3)]
-            g = np.isfinite(slopes)
-            pred = None
-            gc = g & np.isfinite(colours) if len(colours) == len(slopes) else np.zeros(len(slopes), bool)
-            if gc.sum() >= 15 and np.isfinite(cand_colour):
-                k = np.polyfit(colours[gc], slopes[gc], 1)
-                res = slopes[gc] - np.polyval(k, colours[gc])
-                pred = float(np.polyval(k, cand_colour))
-                num['colour_term'] = [round(k[0], 4), round(k[1], 4)]
-            if pred is not None:
-                mad = float(1.4826 * np.median(np.abs(res))) or 0.01
-                zx = (sx - pred) / np.hypot(mad, esx)
-                num['airmass_z_colour'] = round(zx, 1)
-                mc = m - pred * (X - np.median(X))
-                chi_c = float(np.sum(w * (mc - np.sum(w * mc) / np.sum(w)) ** 2) / max(len(m) - 1, 1))
-                num['chi2_after_colour'] = round(chi_c, 2)
-                ok = abs(zx) <= 3
-                ev.append((-1 if ok and chi > 3 and chi_c < chi / 3 else 0, 'airmass',
-                           f"{sx:+.3f} ± {esx:.3f} mag per airmass; field stars of its colour (g−i {cand_colour:.2f}) "
-                           f"{pred:+.3f}: {zx:+.1f}σ.  With the colour term taken out χ²/dof {chi:.1f} → {chi_c:.1f}"
-                           + (': the change is the colour term, not the source' if ok and chi > 3 and chi_c < chi / 3 else '')))
-            elif g.sum() >= 10:
-                med = float(np.median(slopes[g]))
-                mad = float(1.4826 * np.median(np.abs(slopes[g] - med))) or 0.01
-                zx = (sx - med) / np.hypot(mad, esx)
-                num['airmass_z'] = round(zx, 1)
-                cc = np.corrcoef(lt, X)[0, 1] if np.ptp(lt) > 0 else np.nan
-                txt = (f"{sx:+.3f} ± {esx:.3f} mag per airmass, field stars {med:+.3f} (spread {mad:.3f}): "
-                       f"{zx:+.1f}σ")
-                if np.isfinite(cand_colour):
-                    txt += f"; its g−i {cand_colour:.2f}"
-                if abs(zx) > 3:
-                    txt += (' – a colour term: the change follows the airmass' +
-                            (f" (time and airmass correlate, r = {cc:.2f})" if np.isfinite(cc) else ''))
-                ev.append((-1 if abs(zx) > 3 else 0, 'airmass', txt))
+        (_, b), (_, eb) = _wfit(lt, m, e)
+        num['variability'] = dict(chi2_const=_f(chi, 2), mag_per_dex=_f(b), err=_f(eb), points=len(pts))
+        zt = b / eb if eb > 0 else 0
+        ev.append((1 if chi > 3 and abs(zt) > 3 else 0, f'{L}: variability',
+                   f"χ²/dof {chi:.1f} against a constant, {b:+.3f} ± {eb:.3f} mag per dex of time"
+                   + (' (fading)' if zt > 3 else ' (rising)' if zt < -3 else ''), 'new'))
+        good = np.isfinite(X)
+        dX = float(np.ptp(X[good])) if good.sum() >= 5 else 0.0
+        if field.ok and field.cterm and dX > 0:
+            k = field.cterm['k']
+            known_c = np.isfinite(gi_cand)
+            gi_use = gi_cand if known_c else field.cterm['gi_med'] + DC_UNKNOWN
+            dc = gi_use - field.cterm['gi_med']
+            pred = k[0] * gi_use + k[1]
+            amp = abs(k[0] * dc) * dX                       # the most a colour term changes it over the range
+            (_, sx), (_, esx) = _wfit(X[good] - np.median(X[good]), m[good], e[good])
+            resol = 3 * esx * dX                             # what the points resolve over that range
+            ct = dict(airmass=[_f(np.min(X[good]), 2), _f(np.max(X[good]), 2)], field_k=_f(k[0], 4),
+                      dcolour=_f(dc, 2), colour_known=bool(known_c), amplitude=_f(amp, 3), resolvable=_f(resol, 3),
+                      slope=_f(sx, 3), slope_err=_f(esx, 3), predicted=_f(pred, 3))
+            num['colour_term'] = ct
+            src = f"g−i {gi_cand:.2f}" if known_c else f"colour unknown, taken {DC_UNKNOWN} redder than the field"
+            if amp < resol:
+                ev.append((0, f'{L}: colour term', f"not decidable yet: airmass {np.min(X[good]):.2f}–{np.max(X[good]):.2f} "
+                           f"changes a colour term by at most {amp:.3f} mag ({src}), the points resolve {resol:.3f}", 'new'))
+            else:
+                mc = m - pred * (X - np.nanmedian(X))
+                chi_c = _chi(mc[good], e[good])
+                zx = (sx - pred) / np.hypot(esx, field.cterm['sigma'])
+                rho = float(np.corrcoef(lt[good], X[good])[0, 1]) if np.ptp(lt) > 0 else np.nan
+                ct.update(chi2_after=_f(chi_c, 2), z=_f(zx, 1), corr_time_airmass=_f(rho, 2))
+                explained = chi > 3 and chi_c < max(2.0, chi / 3) and abs(zx) < 3
+                ev.append((-1 if explained else (1 if chi_c > 3 and abs(zx) > 3 else 0), f'{L}: colour term',
+                           f"airmass {np.min(X[good]):.2f}–{np.max(X[good]):.2f}: {sx:+.3f} ± {esx:.3f} mag per airmass, "
+                           f"field stars of its colour ({src}) {pred:+.3f}, {zx:+.1f}σ; the colour term taken out, "
+                           f"χ²/dof {chi:.1f} → {chi_c:.1f}" + (': the change is the colour term, not the source' if explained else ''), 'new'))
 
-    # catalogues
-    k = c.get('known')
-    if k:
-        ev.append((-1, 'catalogue', f"{k.get('src')} {k.get('mag')} at {k.get('dist_arcsec')}″"))
-    if c.get('vsx'):
-        ev.append((-1, 'catalogue', f"VSX: {c['vsx']}"))
-    if c.get('catmag') is not None:
-        ev.append((0, 'catalogue', f"catalogue magnitude {c['catmag']}, excess {c.get('excess')} ± "
-                                   f"{c.get('excess_err')} mag"))
-    if c.get('pm'):
-        ev.append((0, 'catalogue', f"proper motion {c['pm']:.0f} mas/yr" + (', red' if c.get('red') else '')
-                   + (', dwarf' if c.get('dwarf') else '')))
-    if not (k or c.get('vsx') or c.get('catmag') is not None) and c.get('kind') == 'afterglow':
-        ev.append((1, 'catalogue', 'nothing in Gaia, PS1, ATLAS or VSX at its place'))
-
-    # the report's own rules
-    if c.get('demoted'):
-        ev.append((-1, 'report', f"demoted: {c['demoted']}"))
+    if obs.known is not None:
+        kra, kde, kmag, ksrc = obs.known
+        d = np.hypot((kra - c['ra']) * np.cos(np.radians(c['dec'])), kde - c['dec']) * 3600
+        if len(d):
+            i = int(np.argmin(d))
+            if d[i] < 2.5:
+                num['known'] = dict(src=str(ksrc[i]), mag=_f(kmag[i], 2), dist=_f(d[i], 1))
     return ev, num
+
+
+def global_evidence(c, obs_list):
+    ev = []
+    rep = next((i for i in c['infos'] if i and 'kind' in i), {})
+    tr = obs_list[0].trig
+    db = rep.get('dist_box')
+    if db is None and tr.get('ra') is not None and tr.get('errorbox_arcmin'):
+        d = np.hypot((c['ra'] - tr['ra']) * np.cos(np.radians(tr['dec'])), c['dec'] - tr['dec']) * 60
+        db = round(float(d / tr['errorbox_arcmin']), 2)
+    c['dist_box'] = db
+    if db is not None:
+        ev.append((1 if db <= 1 else (0 if db <= 2 else -1), 'error box', f"{db} error-box radii from the position", 'where'))
+    ev.append((0, 'found by', '; '.join(c['sources']), 'info'))
+    k = rep.get('known')
+    if k:
+        ev.append((-1, 'catalogue', f"{k.get('src')} {k.get('mag')} at {k.get('dist_arcsec')}″", 'new'))
+    elif c.get('known'):
+        k = c['known']
+        ev.append((-1, 'catalogue', f"{k['src']} {k['mag']} at {k['dist']}″", 'new'))
+    elif rep.get('kind') != 'flare':
+        ev.append((1, 'catalogue', "nothing in the observations' catalogues (ATLAS, Gaia, PS1) at its place", 'new'))
+    if rep.get('vsx'):
+        ev.append((-1, 'catalogue', f"VSX: {rep['vsx']}", 'new'))
+    if rep.get('catmag') is not None:
+        ev.append((0, 'catalogue', f"catalogue magnitude {rep['catmag']}, excess {rep.get('excess')} ± {rep.get('excess_err')}", 'new'))
+    if rep.get('pm'):
+        ev.append((0, 'catalogue', f"proper motion {rep['pm']:.0f} mas/yr" + (', red' if rep.get('red') else ''), 'info'))
+    if rep.get('demoted'):
+        ev.append((-1, 'report', f"demoted: {rep['demoted']}", 'new'))
+    return ev
 
 
 # ---------------------------------------------------------------- plots
 
-def plot_candidate(c, rows, bins_lc, field_X, field_dm, slopes, colours, cand_colour, path, flt):
+MK = {'frame': ('o', 3), 'single': ('.', 4), 'bin': ('s', 5), 'deep': ('D', 7)}
+
+
+def plot_candidate(c, per_obs, path):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    det = [r for r in rows if r['det']]
-    und = [r for r in rows if not r['det'] and np.isfinite(r['lim'])]
     fig, ax = plt.subplots(2, 3, figsize=(15, 8.5))
     a = ax[0, 0]
-    if det:
-        a.errorbar([r['t'] for r in det], [r['mag'] for r in det], [r['err'] for r in det], fmt='o', ms=3,
-                   color='C0', label='single frames')
-    if und:
-        a.plot([r['t'] for r in und], [r['lim'] for r in und], 'v', color='0.6', ms=4, label='frame limit (not seen)')
-    if bins_lc:
-        b = np.array(bins_lc, float)
-        a.errorbar(b[:, 0], b[:, 1], b[:, 2], fmt='s', color='C1', ms=5, label='report bins')
-    a.set_xscale('log'); a.invert_yaxis(); a.set_xlabel('t − T0 [s]'); a.set_ylabel(f'{flt} [mag]')
-    a.set_title('photometry'); a.legend(fontsize=8)
+    for j, (obs, rows, field, gi, ev, num) in enumerate(per_obs):
+        col = f'C{j}'
+        for kind, (mk, ms) in MK.items():
+            d = [r for r in rows if r['kind'] == kind and r['det'] and r['t']]
+            u = [r for r in rows if r['kind'] == kind and not r['det'] and r['t'] and np.isfinite(r['lim'])]
+            if d:
+                a.errorbar([r['t'] for r in d], [r['mag'] for r in d], [r['err'] for r in d], fmt=mk, ms=ms,
+                           color=col, alpha=0.8, label=f"{obs.label} {kind}")
+                if kind in ('bin', 'deep'):
+                    a.hlines([r['mag'] for r in d], [max(r['t1'], 1) for r in d], [r['t2'] for r in d], color=col, lw=0.8)
+            if u and kind in ('frame', 'bin', 'deep'):
+                a.plot([r['t'] for r in u], [r['lim'] for r in u], 'v', ms=ms, color=col, alpha=0.3)
+    a.set_xscale('log'); a.invert_yaxis(); a.set_xlabel('t − T0 [s]'); a.set_ylabel('mag')
+    a.set_title('every measurement (▽ limit where not seen)')
+    if a.get_legend_handles_labels()[0]:
+        a.legend(fontsize=6, ncol=2)
 
+    best = max(per_obs, key=lambda p: sum(r['det'] and r['kind'] in ('frame', 'single') for r in p[1]))
+    obs, rows, field, gi, ev, num = best
     a = ax[0, 1]
-    if len(field_dm):
-        Xs = np.asarray(field_X)
-        edges = np.linspace(np.nanmin(Xs), np.nanmax(Xs), 9)
+    if field.ok:
+        edges = np.linspace(np.nanmin(field.X), np.nanmax(field.X), 9)
         mid, lo, md, hi = [], [], [], []
         for x0, x1 in zip(edges[:-1], edges[1:]):
-            g = (Xs >= x0) & (Xs <= x1)
-            v = field_dm[:, g].ravel(); v = v[np.isfinite(v)]
+            g = (field.X >= x0) & (field.X <= x1)
+            v = field.dm[:, g].ravel(); v = v[np.isfinite(v)]
             if len(v) > 10:
                 mid.append((x0 + x1) / 2); lo.append(np.percentile(v, 16)); md.append(np.median(v)); hi.append(np.percentile(v, 84))
         if mid:
-            a.fill_between(mid, lo, hi, color='0.85', label='field stars 16–84 %')
-            a.plot(mid, md, color='0.5')
-    if det:
-        m = np.array([r['mag'] for r in det]); X = np.array([r['airmass'] for r in det])
-        t = np.array([r['t'] for r in det])
-        sc = a.scatter(X, m - np.median(m), c=np.log10(np.maximum(t, 1)), cmap='viridis', s=14, label='candidate')
-        cb = fig.colorbar(sc, ax=a); cb.set_label('log t − T0')
-    a.invert_yaxis(); a.set_xlabel('airmass'); a.set_ylabel('mag − median'); a.set_title('brightness against airmass')
-    a.legend(fontsize=8)
+            a.fill_between(mid, lo, hi, color='0.85', label='field stars 16–84 %'); a.plot(mid, md, color='0.5')
+    d = [r for r in rows if r['det'] and r['kind'] in ('frame', 'single') and np.isfinite(r['airmass'])]
+    if d:
+        m = np.array([r['mag'] for r in d]); X = np.array([r['airmass'] for r in d])
+        sc = a.scatter(X, m - np.median(m), c=np.log10(np.maximum([r['t'] for r in d], 1)), s=14, cmap='viridis',
+                       label='candidate')
+        fig.colorbar(sc, ax=a).set_label('log t − T0')
+        ct = num.get('colour_term')
+        if ct and ct.get('predicted') is not None:
+            xx = np.array([X.min(), X.max()])
+            a.plot(xx, ct['predicted'] * (xx - np.median(X)), 'r--', lw=1, label='colour term of its colour')
+    a.invert_yaxis(); a.set_xlabel('airmass'); a.set_ylabel('mag − median'); a.set_title(f'{obs.label}: against airmass')
+    if a.get_legend_handles_labels()[0]:
+        a.legend(fontsize=7)
 
     a = ax[0, 2]
-    g = np.isfinite(slopes)
-    if g.sum():
-        if np.isfinite(colours[g]).sum() > 10:
-            a.scatter(colours[g], slopes[g], s=6, color='0.6', label='field stars')
-            a.set_xlabel('ATLAS g − i')
-            if np.isfinite(cand_colour) and 'mag_per_airmass' in c.get('_num', {}):
-                s, e = c['_num']['mag_per_airmass']
-                a.errorbar([cand_colour], [s], [e], fmt='*', ms=14, color='C3', label='candidate')
-        else:
-            a.hist(slopes[g], bins=30, color='0.7', label='field stars')
-            a.set_xlabel('mag per airmass')
-            if 'mag_per_airmass' in c.get('_num', {}):
-                a.axvline(c['_num']['mag_per_airmass'][0], color='C3', label='candidate')
-        a.set_ylabel('mag per airmass' if np.isfinite(colours[g]).sum() > 10 else 'stars')
-        if 'colour_term' in c.get('_num', {}):
-            k = c['_num']['colour_term']
-            xx = np.linspace(np.nanmin(colours[g]), np.nanmax(colours[g]), 5)
-            a.plot(xx, np.polyval(k, xx), color='C0', lw=1, label='field fit')
-        a.legend(fontsize=8)
+    g = (np.isfinite(field.slope) & np.isfinite(field.gi)) if field.ok else np.array([], bool)
+    if g.sum() >= 10:
+        a.scatter(field.gi[g], field.slope[g], s=6, color='0.6', label='field stars')
+        if field.cterm:
+            xx = np.linspace(np.nanmin(field.gi[g]), np.nanmax(field.gi[g]), 5)
+            a.plot(xx, np.polyval(field.cterm['k'], xx), color='C0', lw=1, label='field fit')
+        ct = num.get('colour_term')
+        if ct and np.isfinite(gi):
+            a.errorbar([gi], [ct['slope']], [ct['slope_err']], fmt='*', ms=14, color='C3', label='candidate')
+        a.set_xlabel('ATLAS g − i'); a.set_ylabel('mag per airmass'); a.legend(fontsize=7)
     else:
-        a.text(0.5, 0.5, 'airmass range too small\nfor a colour term', ha='center', va='center',
+        a.text(0.5, 0.5, 'airmass range too small\nor no catalogue colours', ha='center', va='center',
                transform=a.transAxes, color='0.4')
-    a.set_title('airmass slope (colour term)')
+    a.set_title('airmass slope against colour')
 
     a = ax[1, 0]
-    if det:
-        a.plot([r['t'] for r in det], [r['sharp'] for r in det], 'o', ms=3, label='FWHM / stars')
-        a.plot([r['t'] for r in det], [r['ell'] for r in det], 'x', ms=3, label='ellipticity')
-        a.axhline(1, color='0.7', lw=0.8); a.axhline(0.7, color='C3', lw=0.8, ls=':')
-    a.set_xscale('log'); a.set_xlabel('t − T0 [s]'); a.set_title('shape'); a.legend(fontsize=8)
+    for j, (o, rows, *_r) in enumerate(per_obs):
+        d = [r for r in rows if r['det'] and r['kind'] in ('frame', 'single') and np.isfinite(r.get('sharp', np.nan))]
+        if d:
+            a.plot([r['t'] for r in d], [r['sharp'] for r in d], 'o', ms=3, color=f'C{j}', label=f'{o.label} FWHM/stars')
+            a.plot([r['t'] for r in d], [r['ell'] for r in d], 'x', ms=3, color=f'C{j}', alpha=0.5)
+    a.axhline(1, color='0.7', lw=0.8)
+    a.set_xscale('log'); a.set_xlabel('t − T0 [s]'); a.set_title('shape (x: ellipticity)')
+    if a.get_legend_handles_labels()[0]:
+        a.legend(fontsize=7)
 
     a = ax[1, 1]
-    if det:
-        dx = np.array([r['dx'] for r in det]); dy = np.array([r['dy'] for r in det])
-        a.scatter(dx, dy, c=np.log10(np.maximum([r['t'] for r in det], 1)), cmap='viridis', s=12)
-        fw = np.median([r['fwhm'] * r['pix'] for r in det])
-        a.add_patch(plt.Circle((0, 0), fw / 2, fill=False, color='0.6', ls='--'))
-        lim = max(fw, np.nanmax(np.abs(np.r_[dx, dy])) * 1.2)
-        a.set_xlim(-lim, lim); a.set_ylim(-lim, lim); a.set_aspect('equal')
-    a.set_xlabel('ΔRA [″]'); a.set_ylabel('ΔDec [″]'); a.set_title('position in single frames (circle: FWHM/2)')
+    lim = 2.0
+    for j, (o, rows, *_r) in enumerate(per_obs):
+        d = [r for r in rows if r['det'] and r['kind'] in ('frame', 'single')]
+        if d:
+            dx = [r['dx'] for r in d]; dy = [r['dy'] for r in d]
+            a.plot(dx, dy, 'o', ms=3, color=f'C{j}', alpha=0.7, label=o.label)
+            lim = max(lim, float(np.max(np.abs(np.r_[dx, dy]))) * 1.2)
+        nr = [r['near'] for r in rows if r.get('near') and not r['det'] and r['kind'] in ('frame', 'single')]
+        if nr:
+            a.add_patch(plt.Circle((0, 0), float(np.median([n['dist'] for n in nr])), fill=False, color=f'C{j}', ls=':'))
+    a.set_xlim(-lim, lim); a.set_ylim(-lim, lim); a.set_aspect('equal')
+    a.set_xlabel('ΔRA [″]'); a.set_ylabel('ΔDec [″]'); a.set_title('position in single frames (: neighbour)')
+    if a.get_legend_handles_labels()[0]:
+        a.legend(fontsize=7)
 
     a = ax[1, 2]
     a.axis('off')
-    txt = '\n'.join(f"{k}: {v}" for k, v in c.get('_num', {}).items())
-    a.text(0, 1, txt, va='top', family='monospace', fontsize=9)
-    fig.tight_layout()
-    fig.savefig(path, dpi=80)
-    plt.close(fig)
+    txt = []
+    for o, rows, field, gi, ev, num in per_obs:
+        txt.append(o.label)
+        txt += [f"  {k}: {v}" for k, v in num.items()]
+    a.text(0, 1, '\n'.join(txt)[:3000], va='top', family='monospace', fontsize=6.5)
+    fig.tight_layout(); fig.savefig(path, dpi=80); plt.close(fig)
 
 
-def plot_cutouts(c, frames, path, nmax=CUT_FRAMES):
+def plot_cutouts(c, obs, path, nmax=CUT_FRAMES):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     from astropy.io import fits
     from astropy.wcs import WCS
-    fs = [f for f in frames if f.get('fits') and os.path.exists(f['fits'])]
+    fs = [f for f in obs.frames if f.get('fits') and os.path.exists(f['fits'])]
     if not fs:
         return False
     idx = np.unique(np.linspace(0, len(fs) - 1, min(nmax, len(fs))).astype(int))
-    fig, ax = plt.subplots(1, len(idx), figsize=(1.6 * len(idx), 1.9))
-    ax = np.atleast_1d(ax)
-    for a, i in zip(ax, idx):
+    fig, ax = plt.subplots(1, len(idx), figsize=(1.6 * len(idx), 2.0))
+    for a, i in zip(np.atleast_1d(ax), idx):
         f = fs[i]
         a.set_xticks([]); a.set_yticks([])
         try:
@@ -493,133 +687,153 @@ def plot_cutouts(c, frames, path, nmax=CUT_FRAMES):
             a.set_title(f"+{f['t']:.0f} s", fontsize=8)
         except Exception as e:
             a.set_title(str(e)[:20], fontsize=6)
-    fig.tight_layout()
-    fig.savefig(path, dpi=80)
-    plt.close(fig)
+    fig.suptitle(obs.label, fontsize=8)
+    fig.tight_layout(); fig.savefig(path, dpi=80); plt.close(fig)
     return True
 
 
 # ---------------------------------------------------------------- pages
 
-CSS = """body{font-family:sans-serif;margin:1.5em;max-width:1200px}table{border-collapse:collapse}
+CSS = """body{font-family:sans-serif;margin:1.5em;max-width:1250px}table{border-collapse:collapse}
 td,th{padding:3px 8px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}
-.p{color:#080}.m{color:#b00}.z{color:#666}.badge{font-size:85%;margin-right:.6em;white-space:nowrap}
-img{max-width:100%}"""
+.p{color:#080}.m{color:#b00}.z{color:#666}.badge{font-size:82%;margin-right:.5em;white-space:nowrap}img{max-width:100%}"""
 SIGN = {1: ('p', '✔'), -1: ('m', '✘'), 0: ('z', '·')}
-
-
-def _badges(ev):
-    return ' '.join(f"<span class='badge {SIGN[s][0]}' title='{html.escape(x)}'>{SIGN[s][1]} {html.escape(t)}</span>"
-                    for s, t, x in ev)
-
-
-def build(obs, out, max_cands=MAX_CANDS):
-    from astropy.time import Time
-    rep = _load(os.path.join(obs, 'report', 'report.json'), {})
-    trig = rep.get('trigger') or {}
-    t0 = Time(trig['t0'], format='isot', scale='utc').jd if trig.get('t0') else None
-    recs = frames_of(obs)
-    frames = [read_frame(r, t0) for r in recs]
-    if t0 is None and frames:
-        t0 = frames[0]['jd'] - frames[0]['exptime'] / 2 / 86400
-        for f in frames:
-            f['t'] = (f['jd'] - t0) * 86400
-    flt = frames[0]['filter'] if frames else rep.get('filter', '')
-    os.makedirs(out, exist_ok=True)
-    cands = (rep.get('candidates') or [])[:max_cands]
-    ra0 = trig.get('ra', cands[0]['ra'] if cands else 0)
-    dec0 = trig.get('dec', cands[0]['dec'] if cands else 0)
-
-    sra, sde, M, P = field_stars(frames, ra0, dec0) if frames else (np.array([]), np.array([]), np.zeros((0, 0)), None)
-    pscat = np.array([np.hypot(np.nanstd(p[:, 0]), np.nanstd(p[:, 1])) for p in P]) if len(M) else np.array([])
-    X = np.array([f['airmass'] for f in frames])
-    slopes = airmass_slopes(M, X) if len(M) else np.array([])
-    rad = float(np.max(np.hypot(*_xy(sra, sde, ra0, dec0))) / 3600 * 1.1) if len(sra) else 0.3
-    colours = catalog_colours(ra0, dec0, rad, sra, sde) if len(sra) else np.array([])
-    dm = M - np.nanmedian(M, axis=1)[:, None] if len(M) else M
-
-    items = []
-    for n, c in enumerate(cands, 1):
-        rows = candidate_rows(c, frames)
-        cm = c.get('mag_mean')
-        sim = np.abs(np.nanmedian(M, axis=1) - cm) < 1.5 if (cm and len(M)) else np.ones(len(M), bool)
-        s_sim = slopes[sim] if sim.sum() >= 10 else slopes
-        cc = catalog_colours(c['ra'], c['dec'], 0.01, np.array([c['ra']]), np.array([c['dec']]))[0]
-        conc = concentration(c, frames, recs)
-        ev, num = evidence(c, rows, M, slopes, colours, cc, np.nanmedian(M, axis=1) if len(M) else None,
-                           pscat, conc)
-        c['_num'] = num
-        png = f'cand{n:02d}.png'
-        plot_candidate(c, rows, c.get('lightcurve'), X, dm[sim] if sim.sum() >= 10 else dm,
-                       slopes, colours, cc, os.path.join(out, png), flt)
-        cut = f'cand{n:02d}-cut.png'
-        has_cut = plot_cutouts(c, [dict(f, fits=r.get('fits')) for f, r in zip(frames, recs)],
-                               os.path.join(out, cut))
-        items.append(dict(n=n, c=c, ev=ev, num=num, png=png, cut=cut if has_cut else None,
-                          ndet=sum(r['det'] for r in rows), nfr=len(rows)))
-        write_cand_page(out, rep, trig, items[-1])
-
-    write_index(out, obs, rep, trig, items, len(frames), flt)
-    with open(os.path.join(out, 'evidence.json'), 'w') as f:
-        json.dump([dict(n=i['n'], ra=i['c']['ra'], dec=i['c']['dec'], cls=i['c'].get('cls'),
-                        evidence=[dict(sign=s, title=t, text=x) for s, t, x in i['ev']], numbers=i['num'])
-                   for i in items], f, indent=1, default=float)
-    return items
 
 
 def _head(title):
     return f"<!DOCTYPE html><html><head><meta charset='utf-8'><title>{html.escape(title)}</title><style>{CSS}</style></head><body>"
 
 
-def write_index(out, obs, rep, trig, items, nframes, flt):
-    h = [_head(trig.get('name') or os.path.basename(obs))]
-    h.append(f"<h2>{html.escape(trig.get('name') or '')} – {html.escape(os.path.basename(obs))}</h2>")
-    h.append(f"<p>T0 {trig.get('t0')}, error box {trig.get('errorbox_arcmin')}′; {nframes} frames in {html.escape(flt)}; "
-             f"report status <b>{rep.get('status')}</b>.  Evidence prototype: the report's verdict is unchanged.</p>")
-    h.append("<table><tr><th>#</th><th>class</th><th>mag</th><th>box</th><th>frames</th><th>for / against</th></tr>")
-    order = sorted(items, key=lambda i: -sum(s for s, _, _ in i['ev']))
-    for i in order:
-        c = i['c']
-        h.append(f"<tr><td><a href='cand{i['n']:02d}.html'>{i['n']}</a></td><td>{html.escape(str(c.get('cls')))} "
-                 f"<span class=z>{c.get('kind')}</span></td><td>{c.get('mag_mean')}</td><td>{c.get('dist_box')}</td>"
-                 f"<td>{i['ndet']}/{i['nfr']}</td><td>{_badges(i['ev'])}</td></tr>")
-    h.append("</table><p class=z>Rows ordered by the sum of the evidence signs (for − against).</p></body></html>")
+def _badges(ev):
+    return ' '.join(f"<span class='badge {SIGN[s][0]}' title='{html.escape(x)}'>{SIGN[s][1]} {html.escape(t)}</span>"
+                    for s, t, x, k in ev if s)
+
+
+def _all_ev(it):
+    return it['gev'] + [e for p in it['per_obs'] for e in p[4]]
+
+
+def build(paths, out):
+    obs_list = [o for o in (Obs(p) for p in paths) if o.frames or o.cats]
+    t0 = obs_list[0].t0
+    for o in obs_list[1:]:      # one time axis: the first observation's T0
+        if o.t0 and t0 and abs(o.t0 - t0) > 1e-7:
+            o.shift_time((o.t0 - t0) * 86400)
+    fields = {o.path: Field(o) for o in obs_list}
+    cands = associate([x for o in obs_list for x in o.candidates()])
+    os.makedirs(out, exist_ok=True)
+    items = []
+    for n, c in enumerate(cands, 1):
+        gi = atlas_gi(c['ra'], c['dec'], 0.01, np.array([c['ra']]), np.array([c['dec']]))[0]
+        per_obs = []
+        for o in obs_list:
+            rows = [measure(c, cat) for cat in o.frames + o.cats]
+            ev, num = obs_evidence(c, o, rows, fields[o.path], gi)
+            if num.get('known') and not c.get('known'):
+                c['known'] = num['known']
+            per_obs.append((o, rows, fields[o.path], gi, ev, num))
+        gev = global_evidence(c, obs_list)
+        it = dict(n=n, c=c, gi=gi, gev=gev, per_obs=per_obs, png=f'cand{n:02d}.png', cuts=[],
+                  ndet={o.label: sum(r['det'] for r in rows) for o, rows, *_ in per_obs},
+                  nall={o.label: len(rows) for o, rows, *_ in per_obs})
+        it['real'] = sum(s for s, _, _, k in _all_ev(it) if k == 'real')
+        it['new'] = sum(s for s, _, _, k in _all_ev(it) if k == 'new')
+        it['score'] = it['real'] + it['new']
+        plot_candidate(c, per_obs, os.path.join(out, it['png']))
+        for j, o in enumerate(obs_list):
+            p = f'cand{n:02d}-cut{j}.png'
+            if plot_cutouts(c, o, os.path.join(out, p)):
+                it['cuts'].append(p)
+        items.append(it)
+        write_cand_page(out, it)
+    write_index(out, obs_list, items)
+    with open(os.path.join(out, 'evidence.json'), 'w') as f:
+        json.dump(to_json(obs_list, items), f, indent=1, default=lambda x: _f(x, 4))
+    return items
+
+
+def to_json(obs_list, items):
+    """The collection for whoever reads it next (an AI drafting the GCN): plain facts and numbers."""
+    obs = []
+    for o in obs_list:
+        obs.append(dict(label=o.label, site=o.site, filter=o.filter, report_status=o.rep.get('status'),
+                        frames=len(o.frames),
+                        t_first=_f(min((f['t1'] for f in o.frames), default=np.nan), 0),
+                        t_last=_f(max((f['t2'] for f in o.frames), default=np.nan), 0),
+                        steps=[{k: s.get(k) for k in ('step', 't_first', 't_last', 'deep_limit', 'bin_limit', 'fwhm_arcsec',
+                                                      'airmass', 'moon_illum', 'moon_dist_deg', 'sky_mag_arcsec2')}
+                               for s in o.rep.get('steps') or []]))
+    cands = []
+    for it in sorted(items, key=lambda i: -i['score']):
+        c = it['c']
+        cands.append(dict(id=it['n'], ra=_f(c['ra'], 6), dec=_f(c['dec'], 6), dist_box=c.get('dist_box'),
+                          found_by=c['sources'], score=it['score'],
+                          real=it['real'], new=it['new'],
+                          evidence=[dict(sign=s, what=t, text=x, question=k) for s, t, x, k in _all_ev(it)],
+                          numbers={p[0].label: p[5] for p in it['per_obs']}))
+    return dict(schema='asarina-evidence/1', trigger=obs_list[0].trig, observations=obs, candidates=cands)
+
+
+def write_index(out, obs_list, items):
+    tr = obs_list[0].trig
+    h = [_head(tr.get('name') or 'evidence')]
+    h.append(f"<h2>{html.escape(tr.get('name') or '')}</h2><p>T0 {tr.get('t0')}, RA {tr.get('ra')} Dec {tr.get('dec')}, "
+             f"error box {tr.get('errorbox_arcmin')}′.  Evidence prototype: no report, verdict or page changes.</p>")
+    h.append("<table><tr><th>observation</th><th>frames</th><th>t − T0</th><th>deepest</th><th>report</th></tr>")
+    for o in obs_list:
+        st = o.rep.get('steps') or []
+        dl = max((s.get('deep_limit') or 0 for s in st), default=None)
+        t1 = min((f['t1'] for f in o.frames), default=np.nan); t2 = max((f['t2'] for f in o.frames), default=np.nan)
+        h.append(f"<tr><td>{html.escape(o.label)}</td><td>{len(o.frames)}</td><td>{t1:.0f}–{t2:.0f} s</td><td>{dl}</td>"
+                 f"<td>{o.rep.get('status')}</td></tr>")
+    both = [it for it in items if it['real'] > 0 and it['new'] > 0]
+    h.append("</table><p><b>Real and new: " + (', '.join(f"<a href='cand{it['n']:02d}.html'>#{it['n']}</a> "
+             f"(real {it['real']:+d}, new {it['new']:+d}, {it['c'].get('dist_box')} box)" for it in
+             sorted(both, key=lambda i: -i['new'])) if both else 'none') + "</b></p>")
+    h.append("<h3>candidates</h3><table><tr><th>#</th><th>real</th><th>new</th><th>box</th><th>found by</th>"
+             "<th>detections</th><th>is it real? (not an artefact)</th><th>is it new? (a transient)</th></tr>")
+    for it in sorted(items, key=lambda i: -i['score']):
+        c = it['c']
+        found = ' | '.join(s.split(': ', 1)[1] if ': ' in s else s for s in c['sources'])
+        dets = ', '.join(f"{k} {v}/{it['nall'][k]}" for k, v in it['ndet'].items())
+        ev = _all_ev(it)
+        h.append(f"<tr><td><a href='cand{it['n']:02d}.html'>{it['n']}</a></td><td>{it['real']:+d}</td><td>{it['new']:+d}</td>"
+                 f"<td>{c.get('dist_box')}</td><td class=z>{html.escape(found[:160])}</td><td>{html.escape(dets)}</td>"
+                 f"<td>{_badges([e for e in ev if e[3] == 'real'])}</td><td>{_badges([e for e in ev if e[3] == 'new'])}</td></tr>")
+    h.append("</table><p class=z>real / new: the sums of the signs (for − against) on each question; detections: catalogues showing it / "
+             "all catalogues (frames, re-extracted frames, bins, deep images).</p></body></html>")
     with open(os.path.join(out, 'index.html'), 'w') as f:
         f.write('\n'.join(h))
 
 
-def write_cand_page(out, rep, trig, i):
-    c = i['c']
-    h = [_head(f"candidate {i['n']}")]
-    h.append(f"<p><a href='index.html'>← all candidates</a></p>")
-    h.append(f"<h2>#{i['n']} {html.escape(str(c.get('cls')))} {c.get('mag_mean')} mag "
-             f"<span class=z>({c.get('kind')}, RA {c['ra']:.5f} Dec {c['dec']:.5f})</span></h2>")
-    h.append("<table>")
-    for s, t, x in i['ev']:
-        h.append(f"<tr><td class={SIGN[s][0]}>{SIGN[s][1]}</td><td>{html.escape(t)}</td><td>{html.escape(x)}</td></tr>")
+def write_cand_page(out, it):
+    c = it['c']
+    h = [_head(f"candidate {it['n']}"), "<p><a href='index.html'>← all candidates</a></p>"]
+    h.append(f"<h2>#{it['n']} RA {c['ra']:.5f} Dec {c['dec']:.5f} <span class=z>real {it['real']:+d}, new {it['new']:+d}"
+             + (f", ATLAS g−i {it['gi']:.2f}" if np.isfinite(it['gi']) else '') + "</span></h2><table>")
+    for q, name in (('where', 'where'), ('real', 'is it real? (not an artefact)'), ('new', 'is it new? (a transient)'), ('info', 'more')):
+        evq = [e for e in _all_ev(it) if e[3] == q]
+        if evq:
+            h.append(f"<tr><th colspan=3>{name}</th></tr>")
+        for s, t, x, k in evq:
+            h.append(f"<tr><td class={SIGN[s][0]}>{SIGN[s][1]}</td><td>{html.escape(t)}</td><td>{html.escape(x)}</td></tr>")
     h.append("</table>")
-    if i['cut']:
-        h.append(f"<h3>frames</h3><img src='{i['cut']}'>")
-    else:
-        h.append("<p class=z>calibrated frames not kept: no cutouts</p>")
-    h.append(f"<h3>single-frame evidence ({i['ndet']} of {i['nfr']} frames)</h3><img src='{i['png']}'>")
-    h.append("</body></html>")
-    with open(os.path.join(out, f"cand{i['n']:02d}.html"), 'w') as f:
+    h += [f"<p><img src='{cu}'></p>" for cu in it['cuts']] or ["<p class=z>calibrated frames not kept: no cutouts</p>"]
+    h.append(f"<img src='{it['png']}'></body></html>")
+    with open(os.path.join(out, f"cand{it['n']:02d}.html"), 'w') as f:
         f.write('\n'.join(h))
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('obs')
-    ap.add_argument('-o', '--out')
-    ap.add_argument('--max-cands', type=int, default=MAX_CANDS)
+    ap.add_argument('obs', nargs='+', help='observation directories of one trigger')
+    ap.add_argument('-o', '--out', required=True)
     a = ap.parse_args(argv)
-    out = a.out or os.path.join(a.obs, 'evidence')
-    items = build(a.obs, out, a.max_cands)
-    for i in items:
-        print(i['n'], i['c'].get('cls'), i['c'].get('mag_mean'), f"{i['ndet']}/{i['nfr']}",
-              '; '.join(f"{'+' if s > 0 else '-' if s < 0 else '0'}{t}" for s, t, _ in i['ev']))
-    print('->', out)
+    items = build(a.obs, a.out)
+    for it in sorted(items, key=lambda i: -i['score']):
+        print(f"{it['n']:3d} real {it['real']:+3d} new {it['new']:+3d} box {it['c'].get('dist_box')} | "
+              + '; '.join(f"{'+' if s > 0 else '-'}{t}" for s, t, _, k in _all_ev(it) if s))
+    print('->', a.out)
 
 
 if __name__ == '__main__':
