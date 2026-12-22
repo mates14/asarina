@@ -11,8 +11,9 @@ frames (k = 1: the 12 frames as they are; k = 2: a C1 + C2 pair; ...).
 Two ways (--mode):
   combine (default): one TAN grid per observation (--skel; around the trigger: max(BOX_MIN,
      BOX_ERR error radii), within the union of the footprints), every frame projected onto it
-     once (pyrt-combine --skel, cached in <skel dir>/proj), a bin = the clipped, zeropoint-
-     scaled, exposure-weighted mean of its frames where they cover (blank below MIN_COVER),
+     once (pyrt-combine --skel, cached in <skel dir>/proj), a bin = the zeropoint-scaled,
+     exposure-weighted mean of its frames where they cover (blank below MIN_COVER), clipped
+     against the whole step's series as in cube mode,
      the deep image = the bins stacked pixel by pixel; then 4. and 5. below.  Memory: a bin's
      frames over a strip of rows.
   cube: per step, as follows (the whole step's frames in one cube).
@@ -285,7 +286,7 @@ def _grow(b, it):
     return b
 
 
-def stack_strip(X, Sk, rms, kg, wts, groups, clip=True, levels=None):
+def stack_strip(X, Sk, rms, kg, wts, groups, clip=True, levels=None, group_cover=False):
     """Rows of the frame cube X (frames x rows x cols, flux on the first frame's zeropoint, NaN
     off a frame) and their skies Sk -> the weighted means of the frame groups (the bins and
     the deep image, wts the frames' exposure weights), the coverage of all the frames
@@ -301,7 +302,8 @@ def stack_strip(X, Sk, rms, kg, wts, groups, clip=True, levels=None):
     weighted mean sky of all the frames covering the pixel (a rejection does not step the
     level by that frame's sky offset).  levels (one sky level per frame): instead, the bin's
     weighted mean of its frames' levels, one number - the background is flat, with no step where
-    the coverage changes (frames of different sky, a camera or pointing covering only part)."""
+    the coverage changes (frames of different sky, a camera or pointing covering only part).
+    group_cover: also the coverage (weights summed) of every group, (groups x rows x cols)."""
     import warnings
     n = X.shape[0]
     ok = np.isfinite(X)
@@ -332,8 +334,11 @@ def stack_strip(X, Sk, rms, kg, wts, groups, clip=True, levels=None):
                     centre = np.where(ws > 0, np.nansum(np.where(keep, x, 0) * wk, axis=0) / np.maximum(ws, 1e-30),
                                       centre)
     out = np.zeros((len(groups),) + X.shape[1:], np.float32)
+    gcov = np.zeros((len(groups),) + X.shape[1:], np.float32) if group_cover else None
     for j, g in enumerate(groups):
         okg, kg_ = ok[g], keep[g]
+        if group_cover:
+            gcov[j] = np.where(okg, w[g], 0).sum(axis=0)
         kg_ = np.where(((okg.sum(axis=0) > 0) & (kg_.sum(axis=0) == 0))[None], okg, kg_)
         wg = w[g]
         wk = np.where(kg_, wg, 0)
@@ -348,6 +353,8 @@ def stack_strip(X, Sk, rms, kg, wts, groups, clip=True, levels=None):
         sky = np.nansum(np.where(okg, Sk[g], 0) * wa, axis=0)
         out[j] = np.where(ws > 0, num / np.maximum(ws, 1e-30) + sky / np.maximum(wsa, 1e-30), 0)
     cov = np.where(ok, w, 0).sum(axis=0)
+    if group_cover:
+        return out, cov, (ok & ~keep).sum(axis=0).astype(np.int16), gcov
     return out, cov, (ok & ~keep).sum(axis=0).astype(np.int16)
 
 
@@ -470,7 +477,7 @@ def combine_step(args, frames, members, wts, skel, shape, work, k, n, t):
     """1.-3. on a fixed grid (--mode combine): every frame projected onto it once per
     observation and cached (project_cached; --skel's directory/proj), then per bin the
     exposure-weighted mean of its frames with outlier rejection (stack_strip, as the cube mode,
-    over the bin's own frames), each frame scaled to the first frame's zeropoint and NaN off its
+    each pixel against all the step's frames), each frame scaled to the first frame's zeropoint and NaN off its
     footprint: a camera pointing off the field of the other leaves no step in level, and where
     less than MIN_COVER of the bin's exposure covers a pixel the bin is blank there, not
     biased.  The deep image: the bins stacked with rejection, pixel by pixel.  Memory ~ one
@@ -501,7 +508,8 @@ def combine_step(args, frames, members, wts, skel, shape, work, k, n, t):
         return h
 
     def strips(idx, wgt, groups):
-        """stack_strip over the frames idx (scaled, NaN off their footprints), by rows."""
+        """stack_strip over the frames idx (scaled, NaN off their footprints), by rows: the groups'
+        means, their coverages, the rejected frames per pixel."""
         hs = [fits.open(paths[frames[i].stem], memmap=True) for i in idx]
         ks = [np.float32(10 ** (0.4 * (zref - frames[i].zp))) for i in idx]
         skies = []
@@ -510,19 +518,19 @@ def combine_step(args, frames, members, wts, skel, shape, work, k, n, t):
             gain = float(frames[i].hdr.get('GAIN') or 1.0)
             skies.append((med, rms, k_i / gain))
         out = np.zeros((len(groups),) + shape, np.float32)
-        cov = np.zeros(shape, np.float32)
+        cov = np.zeros((len(groups),) + shape, np.float32)
         nrej = np.zeros(shape, np.int16)
-        rows = max(8, int(STACK_MEM // (len(idx) * shape[1] * 4 * 6)))
+        rows = max(8, int(STACK_MEM // ((len(idx) + len(groups)) * shape[1] * 4 * 6)))
         for y0 in range(0, shape[0], rows):
             y1 = min(shape[0], y0 + rows)
             ya, yb = max(0, y0 - GROW), min(shape[0], y1 + GROW)
             X = np.stack([np.asarray(h[0].data[ya:yb], np.float32) * k_i for h, k_i in zip(hs, ks)])
             Sk = np.stack([_sky_at(sk[0], MESH, ya, yb, 0, shape[1]) for sk in skies])
             r = slice(y0 - ya, y0 - ya + (y1 - y0))
-            o, c, nr = stack_strip(X, Sk, [sk[1] for sk in skies], [sk[2] for sk in skies], wgt, groups, clip,
-                                   levels=[float(np.nanmedian(sk[0])) for sk in skies])
+            o, _, nr, c = stack_strip(X, Sk, [sk[1] for sk in skies], [sk[2] for sk in skies], wgt, groups, clip,
+                                      levels=[float(np.nanmedian(sk[0])) for sk in skies], group_cover=True)
             out[:, y0:y1] = o[:, r]
-            cov[y0:y1] = c[r]
+            cov[:, y0:y1] = c[:, r]
             nrej[y0:y1] = nr[r]
         for h in hs:
             h.close()
@@ -530,15 +538,22 @@ def combine_step(args, frames, members, wts, skel, shape, work, k, n, t):
 
     names = []
     t1 = time.time()
+    # all the bins in one pass over all the step's frames: a pixel is clipped against the whole
+    # series, not only its bin's frames (a bin of fewer than CLIP_MIN frames was never clipped:
+    # EP 261221, ORM, a cosmic ray by a star in a 2-frame bin made a FLARE); a one-frame bin
+    # still keeps its pixels (stack_strip)
+    allidx = [i for m in members for i in m]
+    pos = {i: j for j, i in enumerate(allidx)}
+    O, COV, nrej_b = strips(allidx, [wts[i] for i in allidx], [[pos[i] for i in m] for m in members])
+    log.info(f"bins: {int(nrej_b.sum())} frame pixels rejected over the series of {len(allidx)} frames")
     for b, m in enumerate(members):
         fr = [frames[i] for i in m]
         ts = fr[0].t0
         name = (time.strftime('%Y%m%d%H%M%S', time.gmtime(ts)) + f"-{int((ts % 1) * 1000):03d}"
                 + f"-{fr[0].hdr.get('FILTER', 'UNK')}-f{m[0]:03d}b{len(m)}")
         w = [wts[i] for i in m]
-        o, cov, _ = strips(list(m), w, [list(range(len(m)))])
-        good = cov >= MIN_COVER * sum(w)
-        img = np.where(good, o[0] * np.float32(sum(f.exptime for f in fr) / exp0), np.nan).astype(np.float32)
+        good = COV[b] >= MIN_COVER * sum(w)
+        img = np.where(good, O[b] * np.float32(sum(f.exptime for f in fr) / exp0), np.nan).astype(np.float32)
         hdr = stack_keys(bin_header(skel, fr, len(fr), fr[0].hdr), 'clip' if clip else 'mean')
         hdr['COVERMIN'] = (MIN_COVER, 'blank where less of the exposure covers')
         hdr['COVERED'] = (round(float(good.mean()), 4), 'fraction of the grid with data')
