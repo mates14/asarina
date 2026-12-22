@@ -274,7 +274,8 @@ def run_one(slug, kind, force=False):
     os.makedirs(os.path.dirname(logp), exist_ok=True)
     cmd = ['nice', '-n', '10', sys.executable, '-m', 'asarina.pipeline.trigev', 'build', slug, kind] + (['--force'] if force else [])
     with open(logp, 'w') as f:
-        r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd='/tmp')
+        r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd='/tmp',     # one thread each
+                           env=dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1'))
     if r.returncode:
         log(f'{slug} {kind}: failed ({r.returncode}), see {logp}')
     return r.returncode
