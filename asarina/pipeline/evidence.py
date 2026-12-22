@@ -986,6 +986,16 @@ def build(paths, out, link=None, plot_top=PLOT_TOP):
     trig = next((t for t in (_load(os.path.join(p.rstrip('/'), 'report', 'report.json'), {}).get('trigger')
                              for p in paths) if t), None)
     obs_list = [o for o in (Obs(p, trig) for p in paths) if o.frames or o.cats]
+    if not obs_list:      # observed, nothing measured (no solved frame, no catalogue): say so
+        os.makedirs(out, exist_ok=True)
+        tr = trig or {}
+        with open(os.path.join(out, 'index.html'), 'w') as f:
+            f.write(_head(tr.get('name') or 'evidence') + f"<h2>{html.escape(tr.get('name') or '')}</h2><p>"
+                    + ', '.join(html.escape(os.path.basename(p.rstrip('/'))) for p in paths)
+                    + ": no catalogue of any frame (none solved or measured): no candidates to weigh.</p></body></html>")
+        with open(os.path.join(out, 'evidence.json'), 'w') as f:
+            json.dump(dict(schema='asarina-evidence/1', trigger=tr, observations=[], candidates=[]), f, indent=1)
+        return []
     t0 = obs_list[0].t0
     for o in obs_list[1:]:      # one time axis: the first observation's T0
         if o.t0 and t0 and abs(o.t0 - t0) > 1e-7:
