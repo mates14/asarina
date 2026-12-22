@@ -303,6 +303,43 @@ def events(trigs):
     return out
 
 
+def evidence_pages():
+    """trigev's event pages (ev/<slug>/event.json): T0, name and per kind the real-and-new count."""
+    out = []
+    for p in glob.glob(os.path.join(ROOT, 'ev', '*', 'event.json')):
+        m = load(p)
+        if not m:
+            continue
+        d = os.path.dirname(p)
+        pages = {}
+        for k in m.get('pages') or {}:
+            s = load(os.path.join(d, k, 'summary.json'), {})
+            pages[k] = dict(href=f"ev/{m['slug']}/{k}/", n_cand=s.get('n_cand'), built=s.get('built'),
+                            real_new=[x['id'] for x in s.get('real_new') or []])
+        if pages:
+            out.append(dict(slug=m['slug'], t0=m.get('t0'), name=m.get('name'), pages=pages))
+    return out
+
+
+def attach_evidence(evs):
+    """Each browser event gets the evidence page of its T0 (within 2 min) or its name."""
+    def t0s(t):
+        try:
+            return time.mktime(time.strptime(t[:19], '%Y-%m-%dT%H:%M:%S'))
+        except (TypeError, ValueError):
+            return None
+    for e in evidence_pages():
+        s = t0s(e['t0'])
+        hit = None
+        for x in evs:
+            xs = t0s(x['t0'])
+            if (s is not None and xs is not None and abs(xs - s) < 120) or (s is None and x['event'] == e['name']):
+                hit = x
+                break
+        if hit is not None:
+            hit['evidence'] = e['pages']
+
+
 def catalog():
     trigs = []
     for kind in KINDS:
@@ -311,8 +348,10 @@ def catalog():
                 t = trigger_summary(tdir)
                 if t:
                     trigs.append(t)
+    evs = events(trigs)
+    attach_evidence(evs)
     dump(os.path.join(ROOT, 'index.json'), dict(updated=time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime()),
-                                                sites=SITES, events=events(trigs)))
+                                                sites=SITES, events=evs))
     src = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'trigweb.html')
     dst = os.path.join(ROOT, 'index.html')
     if os.path.exists(src) and (not os.path.exists(dst) or os.path.getmtime(src) > os.path.getmtime(dst)):

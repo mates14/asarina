@@ -118,11 +118,11 @@ class Obs:
         if not p or os.path.exists(p) or '/kin/obs/' not in self.path:
             return p
         root = self.path.split('/kin/obs/')[0]
-        for mark in ('/kin/obs/', '/phdb/', '/tmp/', '/png/'):
-            if mark in p:
-                q = root + mark + p.split(mark, 1)[1]
-                if os.path.exists(q) or os.path.exists(q + '.fz'):
-                    return q
+        parts = p.strip('/').split('/')
+        for i in range(len(parts) - 1):      # the longest tail that exists under the root (a copy
+            q = os.path.join(root, *parts[i:])   # pushed to zeus: <root>/phdb-rt/26/1121/x.ecsv)
+            if os.path.exists(q) or os.path.exists(q + '.fz'):
+                return q
         return p
 
     def __init__(self, path, trig=None):
@@ -977,7 +977,12 @@ def _all_ev(it):
     return it['gev'] + [e for p in it['per_obs'] for e in p[4]]
 
 
-def build(paths, out):
+PLOT_TOP = 25      # candidates drawn (plots, cutouts): the best by score; the rest have their page only
+
+
+def build(paths, out, link=None, plot_top=PLOT_TOP):
+    """The evidence pages of one trigger's observations into out/.  link(obs) -> the URL of the
+    observation's own page (trigweb's), shown in the index."""
     trig = next((t for t in (_load(os.path.join(p.rstrip('/'), 'report', 'report.json'), {}).get('trigger')
                              for p in paths) if t), None)
     obs_list = [o for o in (Obs(p, trig) for p in paths) if o.frames or o.cats]
@@ -1017,14 +1022,19 @@ def build(paths, out):
         it['real'] = sum(s for s, _, _, k in _all_ev(it) if k == 'real')
         it['new'] = sum(s for s, _, _, k in _all_ev(it) if k == 'new')
         it['score'] = it['real'] + it['new']
-        it['plots'] = plot_candidate(c, per_obs, out, n)
-        for j, o in enumerate(obs_list):
-            p = plot_cutouts(c, o, out, n, j)
-            if p:
-                it['cuts'].append(p)
+        it['plots'] = []
         items.append(it)
+    for rank, it in enumerate(sorted(items, key=lambda i: -i['score'])):
+        if rank < plot_top:
+            it['plots'] = plot_candidate(it['c'], it['per_obs'], out, it['n'])
+            for j, o in enumerate(obs_list):
+                p = plot_cutouts(it['c'], o, out, it['n'], j)
+                if p:
+                    it['cuts'].append(p)
+        else:
+            it['unplotted'] = plot_top
         write_cand_page(out, it)
-    write_index(out, obs_list, items)
+    write_index(out, obs_list, items, link)
     with open(os.path.join(out, 'evidence.json'), 'w') as f:
         json.dump(to_json(obs_list, items), f, indent=1, default=lambda x: _f(x, 4))
     return items
@@ -1053,17 +1063,20 @@ def to_json(obs_list, items):
     return dict(schema='asarina-evidence/1', trigger=obs_list[0].trig, observations=obs, candidates=cands)
 
 
-def write_index(out, obs_list, items):
+def write_index(out, obs_list, items, link=None):
     tr = obs_list[0].trig
     h = [_head(tr.get('name') or 'evidence')]
     h.append(f"<h2>{html.escape(tr.get('name') or '')}</h2><p>T0 {tr.get('t0')}, RA {tr.get('ra')} Dec {tr.get('dec')}, "
-             f"error box {tr.get('errorbox_arcmin')}′.  Evidence prototype: no report, verdict or page changes.</p>")
+             f"error box {tr.get('errorbox_arcmin')}′.  Every candidate of every telescope, the evidence for and against it; "
+             f"the ratings are the reports', the evidence advisory, nothing here verified.</p>")
     h.append("<table><tr><th>observation</th><th>frames</th><th>t − T0</th><th>deepest</th><th>report</th></tr>")
     for o in obs_list:
         st = o.rep.get('steps') or []
         dl = max((s.get('deep_limit') or 0 for s in st), default=None)
         t1 = min((f['t1'] for f in o.frames), default=np.nan); t2 = max((f['t2'] for f in o.frames), default=np.nan)
-        h.append(f"<tr><td>{html.escape(o.label)}</td><td>{len(o.frames)}</td><td>{t1:.0f}–{t2:.0f} s</td><td>{dl}</td>"
+        u = link(o) if link else None
+        lab = f"<a href='{html.escape(u)}'>{html.escape(o.label)}</a>" if u else html.escape(o.label)
+        h.append(f"<tr><td>{lab}</td><td>{len(o.frames)}</td><td>{t1:.0f}–{t2:.0f} s</td><td>{dl}</td>"
                  f"<td>{o.rep.get('status')}</td></tr>")
     both = [it for it in items if it['real'] > 0 and it['new'] > 0]
     h.append("</table><p><b>Real and new: " + (', '.join(f"<a href='cand{it['n']:02d}.html'>#{it['n']}</a> "
@@ -1097,7 +1110,10 @@ def write_cand_page(out, it):
         for s, t, x, k in evq:
             h.append(f"<tr><td class={SIGN[s][0]}>{SIGN[s][1]}</td><td>{html.escape(t)}</td><td>{html.escape(x)}</td></tr>")
     h.append("</table>")
-    h += [f"<p><img src='{cu}'></p>" for cu in it['cuts']] or ["<p class=z>calibrated frames not kept: no cutouts</p>"]
+    if it.get('unplotted'):
+        h.append(f"<p class=z>not drawn: only the first {it['unplotted']} candidates by score are</p>")
+    else:
+        h += [f"<p><img src='{cu}'></p>" for cu in it['cuts']] or ["<p class=z>calibrated frames not kept: no cutouts</p>"]
     pl = it['plots']
     wide = [p for p in pl if p.endswith(('-lc.png', '-var.png'))]
     h += [f"<p><img src='{p}' style='width:100%'></p>" for p in wide]

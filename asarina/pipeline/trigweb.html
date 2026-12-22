@@ -35,8 +35,9 @@ a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
 </div>
 <div class="sum" id="sum"></div>
 </header>
-<main><table><thead><tr><th data-k="t0">T0 (UT) &#x25BE;</th><th data-k="event">event</th><th>position</th><th data-k="status">best rating</th></tr></thead><tbody id="tb"></tbody></table>
+<main><table><thead><tr><th data-k="t0">T0 (UT) &#x25BE;</th><th data-k="event">event</th><th>position</th><th data-k="status">best rating</th><th title="every telescope's candidates together, the evidence for and against each">evidence</th></tr></thead><tbody id="tb"></tbody></table>
 <p class="mut">Colour: red = likely, yellow = candidate, grey = nothing found (with the deep limit), dashed = observed but no usable result (the reason given). <i>rt</i> = the real-time page, <i>final</i> = the final reprocessing.
+<i>evidence</i>: every telescope's candidates of the event merged, each with the evidence that it is real (not an artefact) and new (a transient); yellow = some candidate is both.
 Ratings are the pipeline's, not verified. The catalogue: <a href="index.json">index.json</a>.</p>
 </main>
 <script>
@@ -83,7 +84,10 @@ function render(){
     const pos=ev.ra!=null?`${(+ev.ra).toFixed(3)} ${(+ev.dec>=0?'+':'')+(+ev.dec).toFixed(3)}${ev.box!=null?` <span class="mut">box ${ev.box}′</span>`:''}`:'';
     const best=LABEL[Object.keys(RANK).find(k=>RANK[k]===st)]||'';
     const cells=order.map(s=>'<td>'+ent.filter(t=>t.site===s).sort((a,b)=>a.kind<b.kind?1:-1).map(badge).join('<br>')+'</td>').join('');
-    return `<tr><td class="t0">${esc((ev.t0||'').replace('T',' ').slice(0,19))}</td><td class="ev">${esc(ev.event)}</td><td>${pos}</td><td>${esc(best)}</td>${cells}</tr>`;
+    const evd=Object.entries(ev.evidence||{}).filter(([k])=>kinds.includes(k)).sort((a,b)=>a[0]<b[0]?-1:1).map(([k,p])=>{
+      const rn=(p.real_new||[]).length;
+      return `<a class="b ${rn?'candidate':''}" href="${esc(p.href)}" title="${esc(`${p.n_cand} candidates; real and new: ${rn?'#'+p.real_new.join(', #'):'none'}; built ${p.built} UT`)}"><span class="k">${k==='rt'?'rt':'final'}</span>${rn?rn+' real+new':'none new'}</a>`}).join('<br>');
+    return `<tr><td class="t0">${esc((ev.t0||'').replace('T',' ').slice(0,19))}</td><td class="ev">${esc(ev.event)}</td><td>${pos}</td><td>${esc(best)}</td><td>${evd}</td>${cells}</tr>`;
   }).join('');
   $('sum').textContent=`${rows.length} events (${ntr} telescope results) of ${DATA.events.length}; catalogue updated ${DATA.updated} UT`;
   const p=new URLSearchParams({q:$('q').value,year:yr,type:ty,rate:rmin,sites:sites.join(','),kinds:kinds.join(',')});

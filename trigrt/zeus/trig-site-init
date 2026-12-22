@@ -12,7 +12,7 @@ mkdir -p "$R"/{etc,kin,raw,log}
 R=$(readlink -f "$R"); T=$(readlink -f "$T")
 [ -e "$R/etc/trigrt.conf" ] || cp "$T/trigrt.conf" "$R/etc/"
 [ -e "$R/etc/asarina.conf" ] || [ ! -f "$T/asarina.conf" ] || printf '# %s real time (trig-site-init): camera settings from the repo, output paths of this root\n[DEFAULT]\ninclude = %s/asarina.conf\nphdb_root = %s/phdb\npng_root = %s/png\nkinseries_dir = %s/kin\n' "$S" "$T" "$R" "$R" "$R" > "$R/etc/asarina.conf"
-[ -e "$R/kin/step-hook" ] || { printf '#!/bin/sh\n# kinseries step hook (ROOT/kin/step-hook): the deep search of the observation, then publish\nexec python3 %s/trig-deep.py --root %s "$1" >> %s/deep.log 2>&1\n' "$(readlink -f "$B")" "$R" "$R" > "$R/kin/step-hook"; chmod +x "$R/kin/step-hook"; }
+[ -e "$R/kin/step-hook" ] || { printf '#!/bin/sh\n# kinseries step hook (ROOT/kin/step-hook): the deep search of the observation, then publish;\n# then the evidence page of its trigger, every telescope together (trigev)\npython3 %s/trig-deep.py --root %s "$1" >> %s/deep.log 2>&1\ncd /tmp && exec python3 -m asarina.pipeline.trigev update "$1" >> %s/trigev.log 2>&1\n' "$(readlink -f "$B")" "$R" "$R" "$R" > "$R/kin/step-hook"; chmod +x "$R/kin/step-hook"; }
 echo "$R: $(ls "$R" | tr '\n' ' ')"
 echo "authorized_keys line for the telescope's key:"
 echo "command=\"$(readlink -f "$B")/trig-gate $R\",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding <key>"
