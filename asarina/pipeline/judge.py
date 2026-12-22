@@ -12,7 +12,12 @@ Advisory only: it changes no score, verdict or report and sends nothing anywhere
 not be reachable or authorised (no key, an expired one, no credit): then judge.json says so per
 candidate, the pages say so plainly, and --retry asks again for those only.
 
-Credentials: ANTHROPIC_API_KEY, or a sign-in of the `ant` CLI, or --key-file (outside the repo).
+Two ways to the model (--via):
+  cli  (default) the `claude` command (Claude Code, `claude -p`), with its own sign-in, as ~/gcn on
+       lascaux does: no API key needed.  It gets only the Read tool, confined to the evidence
+       directory (--restricted), to look at the strips; no session is kept.
+  api  the Anthropic API (the `anthropic` package): ANTHROPIC_API_KEY, a sign-in of the `ant` CLI,
+       or --key-file (outside the repo).
 What leaves the machine: the evidence (sky coordinates, times, magnitudes, the tests' numbers)
 and the cutout images; nothing personal.
 """
@@ -115,12 +120,14 @@ def _client(key_file=None):
     return anthropic.Anthropic()
 
 
-def candidate_message(ev, cand, d):
+def candidate_message(ev, cand, d, images=True):
     """The user turn for one candidate: the trigger and observations, the candidate, its strips."""
     facts = dict(trigger=ev.get('trigger'), observations=ev.get('observations'),
                  candidate={k: cand[k] for k in ('id', 'ra', 'dec', 'dist_box', 'found_by', 'evidence', 'numbers')})
     content = [{'type': 'text', 'text': 'The evidence:\n' + json.dumps(facts, indent=1, default=str)}]
     strips = sorted(f for f in os.listdir(d) if re.fullmatch(rf"cand{cand['id']:02d}-cut\d+\.png", f))
+    if not images:
+        return content
     for f in strips:
         with open(os.path.join(d, f), 'rb') as fh:
             data = base64.standard_b64encode(fh.read()).decode()
@@ -128,6 +135,58 @@ def candidate_message(ev, cand, d):
     content.append({'type': 'text', 'text': f"{len(strips)} image strip(s) above, one per observation that covers "
                                             f"the place.  What is candidate {cand['id']}?"})
     return content
+
+
+CLI_MODEL = {'claude-haiku-5-5': 'haiku', 'claude-sonnet-5-5': 'sonnet', 'claude-opus-5-5': 'opus'}
+AUTH_WORDS = ('not logged in', 'login', 'log in', 'authenticat', 'unauthori', 'api key', 'oauth', 'credential')
+
+
+def judge_cli(claude, model, ev, cand, d, timeout=300):
+    """The same through `claude -p`: the evidence as text, the strips as files it may Read."""
+    import shutil
+    import subprocess
+    exe = shutil.which(claude) or (claude if os.path.exists(claude) else None)
+    if not exe:
+        return dict(status='not authorised', error=f"no `{claude}` command here")
+    msg = candidate_message(ev, cand, d, images=False)
+    strips = sorted(f for f in os.listdir(d) if re.fullmatch(rf"cand{cand['id']:02d}-cut\d+\.png", f))
+    prompt = (msg[0]['text'] + '\n\nThe image strips, one per observation covering the place (look at each with the '
+              'Read tool): ' + ', '.join(os.path.join(d, f) for f in strips) + f"\n\nWhat is candidate {cand['id']}? "
+              'Answer only with the JSON.')
+    cmd = [exe, '-p', '--model', CLI_MODEL.get(model, model), '--system-prompt', SYSTEM, '--tools', 'Read',
+           '--allowedTools', 'Read', '--restricted', '--strict-mcp-config', '--no-session-persistence',
+           '--output-format', 'json', '--json-schema', json.dumps(SCHEMA)]
+    try:
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=d)
+    except subprocess.TimeoutExpired:
+        return dict(status='unavailable', error=f'no answer in {timeout} s')
+    out = (r.stdout or '').strip()
+    try:
+        env = json.loads(out)
+    except json.JSONDecodeError:
+        err = (r.stderr or out)[-400:]
+        st = 'not authorised' if any(w in err.lower() for w in AUTH_WORDS) else 'failed'
+        return dict(status=st, error=f"claude exited {r.returncode}: {err}")
+    res = env.get('result')
+    if env.get('is_error') or r.returncode:
+        err = str(res or env.get('subtype') or r.stderr)[-400:]
+        st = ('not authorised' if any(w in err.lower() for w in AUTH_WORDS) else
+              'no credit' if 'credit' in err.lower() or 'usage limit' in err.lower() else 'failed')
+        return dict(status=st, error=err)
+    ans = env.get('structured_output')
+    if ans is None:
+        try:
+            ans = json.loads(res) if isinstance(res, str) else res
+        except json.JSONDecodeError:
+            m = re.search(r'\{.*\}', res or '', re.S)
+            ans = json.loads(m.group(0)) if m else None
+    if not isinstance(ans, dict) or not set(SCHEMA['required']) <= set(ans):
+        return dict(status='failed', error='no valid JSON in the answer: ' + str(res)[:300])
+    u = env.get('usage') or {}
+    ans.update(status='ok', model=f"{model} via claude -p", cost_usd=env.get('total_cost_usd'),
+               usage=dict(input=u.get('input_tokens'), output=u.get('output_tokens'),
+                          cache_read=u.get('cache_read_input_tokens')))
+    return ans
 
 
 def judge_one(client, model, ev, cand, d, effort):
@@ -238,6 +297,8 @@ def main(argv=None):
     ap.add_argument('--top', type=int, default=0, help='only the N best-scored candidates (0: all)')
     ap.add_argument('--only', type=int, nargs='*', help='only these candidate ids')
     ap.add_argument('--retry', action='store_true', help='ask again only where there is no answer yet')
+    ap.add_argument('--via', default='cli', choices=['cli', 'api'], help='claude -p (default) or the API')
+    ap.add_argument('--claude', default='claude', help='the claude command (--via cli)')
     ap.add_argument('--key-file', help='a file with the API key (keep it outside the repository)')
     ap.add_argument('--dry-run', action='store_true', help='write the requests to DIR/judge-requests/ and stop')
     a = ap.parse_args(argv)
@@ -263,13 +324,14 @@ def main(argv=None):
                                images=sum(x['type'] == 'image' for x in msg)), f, indent=1)
         print(f"{len(cands)} request(s) in {os.path.join(d, 'judge-requests')}")
         return 0
-    client = _client(a.key_file)
+    client = _client(a.key_file) if a.via == 'api' else None
     stop = None
     for c in cands:
         if stop:     # no point asking again with the same credentials
             res[str(c['id'])] = dict(stop)
             continue
-        j = judge_one(client, a.model, ev, c, d, a.effort)
+        j = (judge_one(client, a.model, ev, c, d, a.effort) if a.via == 'api'
+             else judge_cli(a.claude, a.model, ev, c, d))
         j['asked'] = time.strftime('%Y-%m-%dT%H:%M:%S')
         res[str(c['id'])] = j
         if j['status'] in ('not authorised', 'no credit'):
@@ -281,8 +343,10 @@ def main(argv=None):
     write_pages(d, res)
     nok = sum(j.get('status') == 'ok' for j in res.values())
     if stop:
-        print(f"NOT AUTHORISED or no credit: {EXPLAIN[stop['status']]}.  Set ANTHROPIC_API_KEY (or sign in with "
-              f"`ant auth login`, or --key-file), then: python3 -m asarina.pipeline.judge {a.dir} --retry", file=sys.stderr)
+        how = ("sign in to `claude` (run it once and /login)" if a.via == 'cli' else
+               "set ANTHROPIC_API_KEY (or `ant auth login`, or --key-file)")
+        print(f"NOT AUTHORISED or no credit: {EXPLAIN[stop['status']]}.  {how}, then: "
+              f"python3 -m asarina.pipeline.judge {a.dir} --retry", file=sys.stderr)
     return 0 if nok == len(res) else 2
 
 
