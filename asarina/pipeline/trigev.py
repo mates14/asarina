@@ -45,9 +45,10 @@ def load(p, default=None):
 
 
 def dump(p, obj):
-    with open(p + '.tmp', 'w') as f:
+    tmp = f'{p}.{os.getpid()}.tmp'      # parallel builds rescan at once
+    with open(tmp, 'w') as f:
         json.dump(obj, f, indent=1)
-    os.replace(p + '.tmp', p)
+    os.replace(tmp, p)
 
 
 def roots():
