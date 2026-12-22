@@ -473,6 +473,24 @@ def obs_evidence(c, obs, rows, field, gi_cand):
     if len(pts) >= 5:
         t = np.array([r['t'] for r in pts], float); m = np.array([r['mag'] for r in pts])
         e = np.hypot(np.array([r['err'] for r in pts]), 0.005); X = np.array([r['airmass'] for r in pts])
+        # two photometries (imgproc's frames, the steps' re-extracted frames) differ in their zero:
+        # each on its own weighted mean, so only the change over time counts
+        kinds = np.array([r['kind'] for r in pts])
+        for kd in set(kinds):
+            q = kinds == kd
+            m[q] -= np.sum(m[q] / e[q] ** 2) / np.sum(1 / e[q] ** 2)
+        # a known colour: the field's colour term in airmass taken out before any test (a red star
+        # brightens towards the horizon against a calibration made of bluer stars; EP 261221, MCC 446
+        # g-i 1.64: chi2/dof 4.3 -> 1.0); its uncertainty (the field's scatter about the relation) added
+        m_raw, X_ok = m.copy(), np.isfinite(X)
+        if field.ok and field.cterm and np.isfinite(gi_cand) and X_ok.sum() >= 5:
+            pred = field.cterm['k'][0] * gi_cand + field.cterm['k'][1]
+            dXm = np.where(X_ok, X - np.median(X[X_ok]), 0.0)
+            m = m - pred * dXm
+            e = np.hypot(e, field.cterm['sigma'] * np.abs(dXm))
+            num['colour_corrected'] = dict(gi=_f(gi_cand, 2), slope=_f(pred, 4), chi2_raw=_f(_chi(m_raw, e), 2),
+                                           chi2_corrected=_f(_chi(m, e), 2),
+                                           airmass=[_f(np.min(X[X_ok]), 2), _f(np.max(X[X_ok]), 2)])
         chi = _chi(m, e)
         lt = np.log10(np.maximum(t, 1))
         (_, b), (_, eb) = _wfit(lt, m, e)
@@ -492,9 +510,14 @@ def obs_evidence(c, obs, rows, field, gi_cand):
                 one = dict(t=_f(float(np.median([r['t'] for r, kk in zip(pts, k) if kk])), 0), offset=_f(off, 2),
                            chi2_without=_f(best[0], 2), bins_containing=nb)
                 num['one_exposure'] = one
-        ev.append((0 if one else (1 if chi > 3 and abs(zt) > 3 else 0), f'{L}: variability',
+        cc = num.get('colour_corrected')
+        ev.append((0 if one else (1 if chi > 3 and abs(zt) > 3 else (-1 if cc and cc['chi2_raw'] > 3 and chi < 2 else 0)),
+                   f'{L}: variability',
                    f"χ²/dof {chi:.1f} against a constant, {b:+.3f} ± {eb:.3f} mag per dex of time"
-                   + (' (fading)' if zt > 3 else ' (rising)' if zt < -3 else ''), 'new'))
+                   + ((' (fading)' if zt > 3 else ' (rising)' if zt < -3 else '') if chi > 2 else '')
+                   + (f"; colour-corrected (g−i {cc['gi']:.2f}: {cc['slope']:+.3f} mag per airmass from the field, "
+                      f"airmass {cc['airmass'][0]:.2f}–{cc['airmass'][1]:.2f}), uncorrected χ²/dof {cc['chi2_raw']:.1f}"
+                      + (': constant once the colour term is out' if cc['chi2_raw'] > 3 and chi < 2 else '') if cc else ''), 'new'))
         if one:
             ev.append((-1, f'{L}: one exposure', f"the change rests on one exposure at +{one['t']:.0f} s ({one['offset']:+.2f} mag "
                        f"against the rest); without it χ²/dof {chi:.1f} → {one['chi2_without']:.1f}"
@@ -516,7 +539,7 @@ def obs_evidence(c, obs, rows, field, gi_cand):
                        + (': the change is the seeing in its aperture, not the source' if explained else ''), 'new'))
         good = np.isfinite(X)
         dX = float(np.ptp(X[good])) if good.sum() >= 5 else 0.0
-        if field.ok and field.cterm and dX > 0:
+        if field.ok and field.cterm and dX > 0 and not np.isfinite(gi_cand):   # a known colour: corrected above
             k = field.cterm['k']
             known_c = np.isfinite(gi_cand)
             gi_use = gi_cand if known_c else field.cterm['gi_med'] + DC_UNKNOWN
