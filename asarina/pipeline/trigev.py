@@ -293,10 +293,10 @@ def queue_dir():
 def update(dirs):
     obs = scan()
     evs = events(obs)
-    where = {d: (slug, k) for slug, ev in evs.items() for k, ds in ev['obs'].items() for d in ds}
+    where = {os.path.realpath(d): (slug, k) for slug, ev in evs.items() for k, ds in ev['obs'].items() for d in ds}
     for d in dirs:
         d = os.path.abspath(d.rstrip('/'))
-        hit = where.get(d) or where.get(os.path.realpath(d))
+        hit = where.get(os.path.realpath(d))     # /home/mates is /storage/home/mates on zeus
         if not hit:
             log(f'{d}: not under the roots or no report yet')
             continue
