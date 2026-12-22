@@ -128,7 +128,7 @@ class Obs:
                 c = read_cat(r['ecsv'], 'frame')
             except Exception:
                 continue
-            c['stem'], c['fits'] = r['stem'], r.get('fits')
+            c['stem'], c['fits'], c['raw'] = r['stem'], r.get('fits'), r.get('raw')
             self.frames.append(c)
         if self.t0 is None and self.frames:
             self.t0 = self.frames[0]['jd0']
@@ -555,15 +555,32 @@ def global_evidence(c, obs_list):
 
 # ---------------------------------------------------------------- plots
 
-MK = {'frame': ('o', 3), 'single': ('.', 4), 'bin': ('s', 5), 'deep': ('D', 7)}
+MK = {'frame': ('o', 4), 'single': ('.', 6), 'bin': ('s', 6), 'deep': ('D', 8)}
+ARCHIVE = 'https://alasky.cds.unistra.fr/hips-image-services/hips2fits'
 
 
-def plot_candidate(c, per_obs, path):
+def _plt():
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(2, 3, figsize=(15, 8.5))
-    a = ax[0, 0]
+    plt.rcParams.update({'font.size': 11})
+    return plt
+
+
+def _save(fig, out, name):
+    fig.tight_layout()
+    fig.savefig(os.path.join(out, name), dpi=100)
+    import matplotlib.pyplot as plt
+    plt.close(fig)
+    return name
+
+
+def plot_candidate(c, per_obs, out, n):
+    """Separate figures: photometry (full width), airmass, colour term, shape, position."""
+    plt = _plt()
+    names = []
+    # every measurement
+    fig, a = plt.subplots(figsize=(13, 5.5))
     for j, (obs, rows, field, gi, ev, num) in enumerate(per_obs):
         col = f'C{j}'
         for kind, (mk, ms) in MK.items():
@@ -571,20 +588,25 @@ def plot_candidate(c, per_obs, path):
             u = [r for r in rows if r['kind'] == kind and not r['det'] and r['t'] and np.isfinite(r['lim'])]
             if d:
                 a.errorbar([r['t'] for r in d], [r['mag'] for r in d], [r['err'] for r in d], fmt=mk, ms=ms,
-                           color=col, alpha=0.8, label=f"{obs.label} {kind}")
+                           color=col, alpha=0.8, label=f"{obs.label}: {kind}")
                 if kind in ('bin', 'deep'):
-                    a.hlines([r['mag'] for r in d], [max(r['t1'], 1) for r in d], [r['t2'] for r in d], color=col, lw=0.8)
+                    a.hlines([r['mag'] for r in d], [max(r['t1'], 1) for r in d], [r['t2'] for r in d], color=col, lw=1)
             if u and kind in ('frame', 'bin', 'deep'):
                 a.plot([r['t'] for r in u], [r['lim'] for r in u], 'v', ms=ms, color=col, alpha=0.3)
     a.set_xscale('log'); a.invert_yaxis(); a.set_xlabel('t − T0 [s]'); a.set_ylabel('mag')
-    a.set_title('every measurement (▽ limit where not seen)')
+    a.set_title('every measurement: ○ frame  · frame re-extracted  □ bin  ◇ deep;  ▽ limit where not seen')
     if a.get_legend_handles_labels()[0]:
-        a.legend(fontsize=6, ncol=2)
+        a.legend(fontsize=8, ncol=3, loc='best')
+    a.grid(alpha=0.3)
+    names.append(_save(fig, out, f'cand{n:02d}-lc.png'))
 
     best = max(per_obs, key=lambda p: sum(r['det'] and r['kind'] in ('frame', 'single') for r in p[1]))
     obs, rows, field, gi, ev, num = best
-    a = ax[0, 1]
-    if field.ok:
+    d = [r for r in rows if r['det'] and r['kind'] in ('frame', 'single') and np.isfinite(r['airmass'])]
+    ct = num.get('colour_term')
+    # against airmass
+    if d and field.ok:
+        fig, a = plt.subplots(figsize=(6.5, 5))
         edges = np.linspace(np.nanmin(field.X), np.nanmax(field.X), 9)
         mid, lo, md, hi = [], [], [], []
         for x0, x1 in zip(edges[:-1], edges[1:]):
@@ -593,110 +615,227 @@ def plot_candidate(c, per_obs, path):
             if len(v) > 10:
                 mid.append((x0 + x1) / 2); lo.append(np.percentile(v, 16)); md.append(np.median(v)); hi.append(np.percentile(v, 84))
         if mid:
-            a.fill_between(mid, lo, hi, color='0.85', label='field stars 16–84 %'); a.plot(mid, md, color='0.5')
-    d = [r for r in rows if r['det'] and r['kind'] in ('frame', 'single') and np.isfinite(r['airmass'])]
-    if d:
+            a.fill_between(mid, lo, hi, color='0.88', label='field stars 16–84 %'); a.plot(mid, md, color='0.5')
         m = np.array([r['mag'] for r in d]); X = np.array([r['airmass'] for r in d])
-        sc = a.scatter(X, m - np.median(m), c=np.log10(np.maximum([r['t'] for r in d], 1)), s=14, cmap='viridis',
+        sc = a.scatter(X, m - np.median(m), c=np.log10(np.maximum([r['t'] for r in d], 1)), s=18, cmap='viridis',
                        label='candidate')
-        fig.colorbar(sc, ax=a).set_label('log t − T0')
-        ct = num.get('colour_term')
+        fig.colorbar(sc, ax=a).set_label('log (t − T0)')
         if ct and ct.get('predicted') is not None:
             xx = np.array([X.min(), X.max()])
-            a.plot(xx, ct['predicted'] * (xx - np.median(X)), 'r--', lw=1, label='colour term of its colour')
-    a.invert_yaxis(); a.set_xlabel('airmass'); a.set_ylabel('mag − median'); a.set_title(f'{obs.label}: against airmass')
-    if a.get_legend_handles_labels()[0]:
-        a.legend(fontsize=7)
-
-    a = ax[0, 2]
+            a.plot(xx, ct['predicted'] * (xx - np.median(X)), 'r--', lw=1.5, label='colour term of its colour')
+        a.invert_yaxis(); a.set_xlabel('airmass'); a.set_ylabel('mag − median')
+        a.set_title(f'{obs.label}: brightness against airmass'); a.legend(fontsize=8); a.grid(alpha=0.3)
+        names.append(_save(fig, out, f'cand{n:02d}-airmass.png'))
+    # slope against colour
     g = (np.isfinite(field.slope) & np.isfinite(field.gi)) if field.ok else np.array([], bool)
     if g.sum() >= 10:
-        a.scatter(field.gi[g], field.slope[g], s=6, color='0.6', label='field stars')
+        fig, a = plt.subplots(figsize=(6.5, 5))
+        a.scatter(field.gi[g], field.slope[g], s=10, color='0.6', label='field stars')
         if field.cterm:
             xx = np.linspace(np.nanmin(field.gi[g]), np.nanmax(field.gi[g]), 5)
-            a.plot(xx, np.polyval(field.cterm['k'], xx), color='C0', lw=1, label='field fit')
-        ct = num.get('colour_term')
+            a.plot(xx, np.polyval(field.cterm['k'], xx), color='C0', lw=1.5, label='field fit')
         if ct and np.isfinite(gi):
-            a.errorbar([gi], [ct['slope']], [ct['slope_err']], fmt='*', ms=14, color='C3', label='candidate')
-        a.set_xlabel('ATLAS g − i'); a.set_ylabel('mag per airmass'); a.legend(fontsize=7)
+            a.errorbar([gi], [ct['slope']], [ct['slope_err']], fmt='*', ms=16, color='C3', label='candidate')
+        a.set_xlabel('ATLAS g − i'); a.set_ylabel('mag per airmass'); a.set_title(f'{obs.label}: airmass slope against colour')
+        a.legend(fontsize=8); a.grid(alpha=0.3)
+        names.append(_save(fig, out, f'cand{n:02d}-colour.png'))
+    # shape
+    fig, a = plt.subplots(figsize=(6.5, 5))
+    for j, (o, rows_, *_r) in enumerate(per_obs):
+        dd = [r for r in rows_ if r['det'] and r['kind'] in ('frame', 'single') and np.isfinite(r.get('sharp', np.nan))]
+        if dd:
+            a.plot([r['t'] for r in dd], [r['sharp'] for r in dd], 'o', ms=4, color=f'C{j}', label=f'{o.label}: FWHM / sources of its mag')
+            a.plot([r['t'] for r in dd], [r['ell'] for r in dd], 'x', ms=4, color=f'C{j}', alpha=0.5)
+    a.axhline(1, color='0.6', lw=0.8)
+    a.set_xscale('log'); a.set_xlabel('t − T0 [s]'); a.set_title('shape (× ellipticity)'); a.grid(alpha=0.3)
+    if a.get_legend_handles_labels()[0]:
+        a.legend(fontsize=8)
+        names.append(_save(fig, out, f'cand{n:02d}-shape.png'))
     else:
-        a.text(0.5, 0.5, 'airmass range too small\nor no catalogue colours', ha='center', va='center',
-               transform=a.transAxes, color='0.4')
-    a.set_title('airmass slope against colour')
-
-    a = ax[1, 0]
-    for j, (o, rows, *_r) in enumerate(per_obs):
-        d = [r for r in rows if r['det'] and r['kind'] in ('frame', 'single') and np.isfinite(r.get('sharp', np.nan))]
-        if d:
-            a.plot([r['t'] for r in d], [r['sharp'] for r in d], 'o', ms=3, color=f'C{j}', label=f'{o.label} FWHM/stars')
-            a.plot([r['t'] for r in d], [r['ell'] for r in d], 'x', ms=3, color=f'C{j}', alpha=0.5)
-    a.axhline(1, color='0.7', lw=0.8)
-    a.set_xscale('log'); a.set_xlabel('t − T0 [s]'); a.set_title('shape (x: ellipticity)')
-    if a.get_legend_handles_labels()[0]:
-        a.legend(fontsize=7)
-
-    a = ax[1, 1]
-    lim = 2.0
-    for j, (o, rows, *_r) in enumerate(per_obs):
-        d = [r for r in rows if r['det'] and r['kind'] in ('frame', 'single')]
-        if d:
-            dx = [r['dx'] for r in d]; dy = [r['dy'] for r in d]
-            a.plot(dx, dy, 'o', ms=3, color=f'C{j}', alpha=0.7, label=o.label)
+        plt.close(fig)
+    # position
+    fig, a = plt.subplots(figsize=(6.5, 5))
+    lim, any_ = 2.0, False
+    for j, (o, rows_, *_r) in enumerate(per_obs):
+        dd = [r for r in rows_ if r['det'] and r['kind'] in ('frame', 'single')]
+        if dd:
+            any_ = True
+            dx = [r['dx'] for r in dd]; dy = [r['dy'] for r in dd]
+            a.plot(dx, dy, 'o', ms=4, color=f'C{j}', alpha=0.7, label=o.label)
             lim = max(lim, float(np.max(np.abs(np.r_[dx, dy]))) * 1.2)
-        nr = [r['near'] for r in rows if r.get('near') and not r['det'] and r['kind'] in ('frame', 'single')]
+        nr = [r['near'] for r in rows_ if r.get('near') and not r['det'] and r['kind'] in ('frame', 'single')]
         if nr:
-            a.add_patch(plt.Circle((0, 0), float(np.median([n['dist'] for n in nr])), fill=False, color=f'C{j}', ls=':'))
-    a.set_xlim(-lim, lim); a.set_ylim(-lim, lim); a.set_aspect('equal')
-    a.set_xlabel('ΔRA [″]'); a.set_ylabel('ΔDec [″]'); a.set_title('position in single frames (: neighbour)')
-    if a.get_legend_handles_labels()[0]:
-        a.legend(fontsize=7)
-
-    a = ax[1, 2]
-    a.axis('off')
-    txt = []
-    for o, rows, field, gi, ev, num in per_obs:
-        txt.append(o.label)
-        txt += [f"  {k}: {v}" for k, v in num.items()]
-    a.text(0, 1, '\n'.join(txt)[:3000], va='top', family='monospace', fontsize=6.5)
-    fig.tight_layout(); fig.savefig(path, dpi=80); plt.close(fig)
+            a.add_patch(plt.Circle((0, 0), float(np.median([q['dist'] for q in nr])), fill=False, color=f'C{j}', ls=':'))
+    if any_:
+        a.set_xlim(-lim, lim); a.set_ylim(-lim, lim); a.set_aspect('equal'); a.grid(alpha=0.3)
+        a.set_xlabel('ΔRA [″]'); a.set_ylabel('ΔDec [″]'); a.set_title('position in single frames (dotted: a neighbour)')
+        a.legend(fontsize=8)
+        names.append(_save(fig, out, f'cand{n:02d}-pos.png'))
+    else:
+        plt.close(fig)
+    return names
 
 
-def plot_cutouts(c, obs, path, nmax=CUT_FRAMES):
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
+def _ecsv_wcs(path):
+    """The WCS imgproc solved for a frame, from its ECSV's meta (and the image size)."""
+    from astropy.io import fits
+    from astropy.table import Table
+    from astropy.wcs import WCS
+    m = Table.read(path, format='ascii.ecsv').meta
+    h = fits.Header()
+    for k, v in m.items():
+        if isinstance(v, (str, int, float)) and len(k) <= 8 and re.match(r'^(CTYPE|CRVAL|CRPIX|CD\d|CDELT|CUNIT|PC\d|PV\d|A_|B_|AP_|BP_|LONPOLE|LATPOLE|RADESYS|EQUINOX)', k) \
+                and not k.endswith('T'):
+            h[k] = v
+    return WCS(h), (m.get('IMAGEH') or m.get('NAXIS2')), (m.get('IMAGEW') or m.get('NAXIS1'))
+
+
+def _section(s):
+    m = re.match(r'\[(\d+):(\d+),(\d+):(\d+)\]', str(s or ''))
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _image_cut(path, ra, dec, half=CUT, wcs_from=None, wcs=None):
+    """(cutout, its WCS) of an image around ra, dec; None if outside.  wcs_from: an ECSV whose WCS
+    to use (a raw frame: cut to its DATASEC first, as calibration does)."""
     from astropy.io import fits
     from astropy.wcs import WCS
-    fs = [f for f in obs.frames if f.get('fits') and os.path.exists(f['fits'])]
-    if not fs:
-        return False
-    idx = np.unique(np.linspace(0, len(fs) - 1, min(nmax, len(fs))).astype(int))
-    fig, ax = plt.subplots(1, len(idx), figsize=(1.6 * len(idx), 2.0))
-    for a, i in zip(np.atleast_1d(ax), idx):
-        f = fs[i]
-        a.set_xticks([]); a.set_yticks([])
+    with fits.open(path) as h:
+        k = next(i for i, x in enumerate(h) if x.data is not None and x.data.ndim == 2)
+        d = h[k].data
+        if wcs_from:
+            w, ny, nx = _ecsv_wcs(wcs_from)
+            sec = _section(h[k].header.get('DATASEC'))
+            if sec and (ny, nx) != d.shape:
+                d = d[sec[2] - 1:sec[3], sec[0] - 1:sec[1]]
+            if ny and nx and d.shape != (int(ny), int(nx)):
+                return None
+        elif wcs is not None:
+            w = wcs
+        else:
+            w = WCS(h[k].header)
+        x, y = w.all_world2pix(ra, dec, 0)
+        x, y = int(round(float(x))), int(round(float(y)))
+        if not (0 <= x < d.shape[1] and 0 <= y < d.shape[0]):
+            return None
+        y0, x0 = max(0, y - half), max(0, x - half)
+        cut = d[y0:y + half + 1, x0:x + half + 1].astype(float)
+        return cut, w[y0:y + half + 1, x0:x + half + 1]
+
+
+def archive_cut(c, wcs, shape, path):
+    """The archive's view of the same piece of sky, in the cutout's own projection (hips2fits:
+    Pan-STARRS colour north of -30, DSS2 colour south)."""
+    import urllib.parse
+    import urllib.request
+    if os.path.exists(path):
+        return path
+    hips = 'CDS/P/PanSTARRS/DR1/color-i-r-g' if c['dec'] > -29.5 else 'CDS/P/DSS2/color'
+    scale = 4   # the archive at 4x our sampling
+    M = wcs.celestial.pixel_scale_matrix / scale          # deg per archive pixel (CD), any PC/CDELT form
+    cx, cy = (shape[1] - 1) / 2, (shape[0] - 1) / 2       # the cutout's centre, 0-based
+    ra_c, de_c = wcs.celestial.all_pix2world(cx, cy, 0)
+    hdr = dict(NAXIS=2, NAXIS1=shape[1] * scale, NAXIS2=shape[0] * scale, CTYPE1='RA---TAN', CTYPE2='DEC--TAN',
+               CRVAL1=float(ra_c), CRVAL2=float(de_c), CRPIX1=shape[1] * scale / 2 + 0.5, CRPIX2=shape[0] * scale / 2 + 0.5,
+               CD1_1=float(M[0, 0]), CD1_2=float(M[0, 1]), CD2_1=float(M[1, 0]), CD2_2=float(M[1, 1]))
+    q = urllib.parse.urlencode(dict(hips=hips, wcs=json.dumps(hdr, default=float), format='jpg', stretch='asinh'))
+    try:
+        with urllib.request.urlopen(f'{ARCHIVE}?{q}', timeout=60) as r, open(path, 'wb') as f:
+            f.write(r.read())
+        return path
+    except Exception:
+        return None
+
+
+def _deep_cut(obs, ra, dec, nmax=60):
+    """Our own deep view: the mean of the frames projected onto the observation's grid (proj/)."""
+    ps = sorted(glob.glob(os.path.join(obs.path, 'proj', '*.fits')))
+    if not ps:
+        return None
+    ps = [ps[k] for k in np.unique(np.linspace(0, len(ps) - 1, min(nmax, len(ps))).astype(int))]
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    try:      # the projected frames carry no WCS: the observation's grid does
+        grid = WCS(fits.Header.fromtextfile(os.path.join(obs.path, 'skel.hdr')))
+    except Exception:
+        return None
+    acc, w0 = [], None
+    for p in ps:
         try:
-            with fits.open(f['fits']) as h:
-                d, hdr = h[0].data, h[0].header
-                x, y = WCS(hdr).all_world2pix(c['ra'], c['dec'], 0)
-                x, y = int(round(float(x))), int(round(float(y)))
-                cut = d[max(0, y - CUT):y + CUT + 1, max(0, x - CUT):x + CUT + 1].astype(float)
-            lo, hi = np.nanpercentile(cut, [5, 99.5])
-            a.imshow(cut, origin='lower', cmap='gray_r', vmin=lo, vmax=hi)
-            a.add_patch(plt.Circle((min(x, CUT), min(y, CUT)), 4, fill=False, color='r', lw=0.8))
-            a.set_title(f"+{f['t']:.0f} s", fontsize=8)
-        except Exception as e:
-            a.set_title(str(e)[:20], fontsize=6)
-    fig.suptitle(obs.label, fontsize=8)
-    fig.tight_layout(); fig.savefig(path, dpi=80); plt.close(fig)
-    return True
+            r = _image_cut(p, ra, dec, wcs=grid)
+        except Exception:
+            continue
+        if r is None or (acc and r[0].shape != acc[0].shape):
+            continue
+        acc.append(r[0] - np.nanmedian(r[0])); w0 = w0 or r[1]
+    if len(acc) < 2:
+        return None
+    return np.nanmean(acc, axis=0), w0, len(acc)
+
+
+def plot_cutouts(c, obs, out, n, j, nmax=CUT_FRAMES):
+    """One strip per observation: archive (same projection), our deep view, the frames over time."""
+    plt = _plt()
+    srcs = [f for f in obs.frames if f.get('fits') and os.path.exists(f['fits'])]
+    raw = not srcs
+    if raw:   # the calibrated frames are gone (the runner's cleanup): the raw ones with imgproc's WCS
+        srcs = []
+        for f in obs.frames:
+            for q in (f.get('raw'), (f.get('raw') or '') + '.fz', (f.get('raw') or '')[:-3] if (f.get('raw') or '').endswith('.fz') else None):
+                if q and os.path.exists(q):
+                    f['raw'] = q
+                    srcs.append(f)
+                    break
+    deep = _deep_cut(obs, c['ra'], c['dec'])
+    if not srcs and deep is None:
+        return None
+    panels = []
+    ref_wcs = ref_shape = None
+    if deep is not None:
+        ref_wcs, ref_shape = deep[1], deep[0].shape
+        panels.append(('deep', deep[0], f"our deep ({deep[2]} frames)"))
+    idx = np.unique(np.linspace(0, len(srcs) - 1, min(nmax, len(srcs))).astype(int)) if srcs else []
+    for i in idx:
+        f = srcs[i]
+        try:
+            r = _image_cut(f['raw'], c['ra'], c['dec'], wcs_from=f['path']) if raw else _image_cut(f['fits'], c['ra'], c['dec'])
+        except Exception:
+            r = None
+        if r is None:
+            continue
+        if ref_wcs is None:
+            ref_wcs, ref_shape = r[1], r[0].shape
+        panels.append(('frame', r[0], f"+{f['t']:.0f} s" + (' raw' if raw else '')))
+    arch = archive_cut(c, ref_wcs, ref_shape, os.path.join(out, f'cand{n:02d}-arch{j}.jpg')) if ref_wcs is not None else None
+    k = len(panels) + (1 if arch else 0)
+    fig, ax = plt.subplots(1, k, figsize=(2.3 * k, 2.6))
+    ax = np.atleast_1d(ax)
+    i0 = 0
+    if arch:
+        import matplotlib.image as mpimg
+        ax[0].imshow(mpimg.imread(arch), origin='upper')
+        sz = mpimg.imread(arch).shape
+        ax[0].add_patch(plt.Circle((sz[1] / 2, sz[0] / 2), 4 * sz[1] / ref_shape[1], fill=False, color='w', lw=1))
+        ax[0].set_title('PS1' if c['dec'] > -29.5 else 'DSS2', fontsize=9)
+        i0 = 1
+    for a, (kind, cut, title) in zip(ax[i0:], panels):
+        lo, hi = np.nanpercentile(cut, [5, 99.5])
+        a.imshow(cut, origin='lower', cmap='gray_r', vmin=lo, vmax=hi)
+        a.add_patch(plt.Circle((cut.shape[1] / 2 - 0.5, cut.shape[0] / 2 - 0.5), 4, fill=False, color='r', lw=1))
+        a.set_title(title, fontsize=9)
+    for a in ax:
+        a.set_xticks([]); a.set_yticks([])
+    if arch:   # the archive's jpg is drawn top-down: flip it to match origin='lower'
+        ax[0].invert_yaxis()
+    fig.suptitle(f"{obs.label}  (same orientation in all panels)", fontsize=10)
+    return _save(fig, out, f'cand{n:02d}-cut{j}.png')
 
 
 # ---------------------------------------------------------------- pages
 
-CSS = """body{font-family:sans-serif;margin:1.5em;max-width:1250px}table{border-collapse:collapse}
+CSS = """body{font-family:sans-serif;margin:1.5em;max-width:1400px}table{border-collapse:collapse}
 td,th{padding:3px 8px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}
-.p{color:#080}.m{color:#b00}.z{color:#666}.badge{font-size:82%;margin-right:.5em;white-space:nowrap}img{max-width:100%}"""
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}.grid img{width:100%}.p{color:#080}.m{color:#b00}.z{color:#666}.badge{font-size:82%;margin-right:.5em;white-space:nowrap}img{max-width:100%}"""
 SIGN = {1: ('p', '✔'), -1: ('m', '✘'), 0: ('z', '·')}
 
 
@@ -733,16 +872,16 @@ def build(paths, out):
                 c['known'] = num['known']
             per_obs.append((o, rows, fields[o.path], gi, ev, num))
         gev = global_evidence(c, obs_list)
-        it = dict(n=n, c=c, gi=gi, gev=gev, per_obs=per_obs, png=f'cand{n:02d}.png', cuts=[],
+        it = dict(n=n, c=c, gi=gi, gev=gev, per_obs=per_obs, cuts=[],
                   ndet={o.label: sum(r['det'] for r in rows) for o, rows, *_ in per_obs},
                   nall={o.label: len(rows) for o, rows, *_ in per_obs})
         it['real'] = sum(s for s, _, _, k in _all_ev(it) if k == 'real')
         it['new'] = sum(s for s, _, _, k in _all_ev(it) if k == 'new')
         it['score'] = it['real'] + it['new']
-        plot_candidate(c, per_obs, os.path.join(out, it['png']))
+        it['plots'] = plot_candidate(c, per_obs, out, n)
         for j, o in enumerate(obs_list):
-            p = f'cand{n:02d}-cut{j}.png'
-            if plot_cutouts(c, o, os.path.join(out, p)):
+            p = plot_cutouts(c, o, out, n, j)
+            if p:
                 it['cuts'].append(p)
         items.append(it)
         write_cand_page(out, it)
@@ -819,7 +958,14 @@ def write_cand_page(out, it):
             h.append(f"<tr><td class={SIGN[s][0]}>{SIGN[s][1]}</td><td>{html.escape(t)}</td><td>{html.escape(x)}</td></tr>")
     h.append("</table>")
     h += [f"<p><img src='{cu}'></p>" for cu in it['cuts']] or ["<p class=z>calibrated frames not kept: no cutouts</p>"]
-    h.append(f"<img src='{it['png']}'></body></html>")
+    pl = it['plots']
+    h.append(f"<p><img src='{pl[0]}' style='width:100%'></p><div class=grid>")
+    h += [f"<img src='{p}'>" for p in pl[1:]]
+    h.append("</div><h3>numbers</h3><table>")
+    for o, rows, field, gi, ev, num in it['per_obs']:
+        for k, v in num.items():
+            h.append(f"<tr><td>{html.escape(o.label)}</td><td>{html.escape(k)}</td><td><code>{html.escape(json.dumps(v, default=lambda x: _f(x, 4)))}</code></td></tr>")
+    h.append("</table></body></html>")
     with open(os.path.join(out, f"cand{it['n']:02d}.html"), 'w') as f:
         f.write('\n'.join(h))
 
