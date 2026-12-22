@@ -113,6 +113,8 @@ def scan():
                     tr = lists.get((r.get('site'), int(r.get('target')))) or {}
                 except (TypeError, ValueError):
                     tr = {}
+            if not tr.get('t0'):          # not a trigger (a kinseries of another target): no event
+                continue
             out[d] = dict(kind=kind, mtime=mt, site=r.get('site'), name=r.get('name'), status=r.get('status'),
                           object=r.get('object'), trigger=tr or None, t0=tr.get('t0'),
                           event=tr.get('name') or r.get('object'))

@@ -124,7 +124,11 @@ def main(argv=None):
         return 0
     rc = 0
     for o in a.obs:
-        if not os.path.exists(os.path.join(o, 'report', 'report.json')):
+        try:
+            rep = json.load(open(os.path.join(o, 'report', 'report.json')))
+        except (OSError, ValueError):
+            continue
+        if not rep.get('trigger'):      # kinseries runs on other targets too (A Cyg): triggers only
             continue
         with open(os.path.join(HOME, '.trig-push.lock'), 'w') as lk:   # one push at a time
             fcntl.flock(lk, fcntl.LOCK_EX)
