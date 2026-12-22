@@ -478,9 +478,28 @@ def obs_evidence(c, obs, rows, field, gi_cand):
         (_, b), (_, eb) = _wfit(lt, m, e)
         num['variability'] = dict(chi2_const=_f(chi, 2), mag_per_dex=_f(b), err=_f(eb), points=len(pts))
         zt = b / eb if eb > 0 else 0
-        ev.append((1 if chi > 3 and abs(zt) > 3 else 0, f'{L}: variability',
+        # one exposure carrying it all (a cosmic ray next to the source, a satellite): leave each
+        # exposure out in turn (a frame and its re-extraction together)
+        one = None
+        t1s = np.array([r.get('t1') if r.get('t1') is not None else r['t'] for r in pts], float)
+        if chi > 3 and len(np.unique(t1s)) >= 5:
+            best = min(((_chi(m[t1s != u], e[t1s != u]), u) for u in np.unique(t1s)), key=lambda x: x[0])
+            if best[0] <= max(2.0, chi / 5):
+                u = best[1]; k = t1s == u
+                off = float(np.median(m[k]) - np.median(m[~k]))
+                nb = sum(1 for r in rows if r['kind'] in ('bin', 'deep') and r['det'] and r.get('t1') is not None
+                         and r['t1'] <= u <= r['t2'])
+                one = dict(t=_f(float(np.median([r['t'] for r, kk in zip(pts, k) if kk])), 0), offset=_f(off, 2),
+                           chi2_without=_f(best[0], 2), bins_containing=nb)
+                num['one_exposure'] = one
+        ev.append((0 if one else (1 if chi > 3 and abs(zt) > 3 else 0), f'{L}: variability',
                    f"χ²/dof {chi:.1f} against a constant, {b:+.3f} ± {eb:.3f} mag per dex of time"
                    + (' (fading)' if zt > 3 else ' (rising)' if zt < -3 else ''), 'new'))
+        if one:
+            ev.append((-1, f'{L}: one exposure', f"the change rests on one exposure at +{one['t']:.0f} s ({one['offset']:+.2f} mag "
+                       f"against the rest); without it χ²/dof {chi:.1f} → {one['chi2_without']:.1f}"
+                       + (f"; it is also in {nb} bin(s)/stack(s) containing that exposure" if nb else '')
+                       + ': a cosmic ray or a satellite by the source?', 'new'))
         # an extended source (a galaxy): its aperture magnitude follows the seeing, not the source
         see = np.array([(r.get('fwhm_star') or np.nan) * r['pix'] for r in pts], float)
         fs = np.isfinite(see)
