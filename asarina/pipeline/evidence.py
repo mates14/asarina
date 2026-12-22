@@ -807,6 +807,8 @@ def plot_cutouts(c, obs, out, n, j, nmax=CUT_FRAMES):
             ref_wcs, ref_shape = r[1], r[0].shape
         panels.append(('frame', r[0], f"+{f['t']:.0f} s" + (' raw' if raw else '')))
     arch = archive_cut(c, ref_wcs, ref_shape, os.path.join(out, f'cand{n:02d}-arch{j}.jpg')) if ref_wcs is not None else None
+    if not panels:      # outside this telescope's field
+        return None
     k = len(panels) + (1 if arch else 0)
     fig, ax = plt.subplots(1, k, figsize=(2.3 * k, 2.6))
     ax = np.atleast_1d(ax)
