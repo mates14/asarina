@@ -481,6 +481,20 @@ def obs_evidence(c, obs, rows, field, gi_cand):
         ev.append((1 if chi > 3 and abs(zt) > 3 else 0, f'{L}: variability',
                    f"χ²/dof {chi:.1f} against a constant, {b:+.3f} ± {eb:.3f} mag per dex of time"
                    + (' (fading)' if zt > 3 else ' (rising)' if zt < -3 else ''), 'new'))
+        # an extended source (a galaxy): its aperture magnitude follows the seeing, not the source
+        see = np.array([(r.get('fwhm_star') or np.nan) * r['pix'] for r in pts], float)
+        fs = np.isfinite(see)
+        if (num.get('fwhm_ratio') or 0) > EXTENDED and fs.sum() >= 5 and np.ptp(see[fs]) > 0:
+            (_, ss), (_, ess) = _wfit(see[fs] - np.median(see[fs]), m[fs], e[fs])
+            chi_s = _chi(m[fs] - ss * (see[fs] - np.median(see[fs])), e[fs])
+            rho = float(np.corrcoef(lt[fs], see[fs])[0, 1])
+            num['seeing'] = dict(slope=_f(ss, 3), err=_f(ess, 3), chi2_after=_f(chi_s, 2), corr_time_seeing=_f(rho, 2),
+                                 range=[_f(np.min(see[fs]), 2), _f(np.max(see[fs]), 2)])
+            explained = chi > 2 and abs(ss) > 3 * ess and chi_s < max(1.5, chi / 2)
+            ev.append((-1 if explained else 0, f'{L}: seeing',
+                       f"extended: {ss:+.3f} ± {ess:.3f} mag per arcsec of seeing ({np.min(see[fs]):.1f}–{np.max(see[fs]):.1f}″, "
+                       f"correlated with time {rho:+.2f}); the seeing taken out, χ²/dof {chi:.1f} → {chi_s:.1f}"
+                       + (': the change is the seeing in its aperture, not the source' if explained else ''), 'new'))
         good = np.isfinite(X)
         dX = float(np.ptp(X[good])) if good.sum() >= 5 else 0.0
         if field.ok and field.cterm and dX > 0:
@@ -556,6 +570,7 @@ def global_evidence(c, obs_list):
 # ---------------------------------------------------------------- plots
 
 MK = {'frame': ('o', 4), 'single': ('.', 6), 'bin': ('s', 6), 'deep': ('D', 8)}
+EXTENDED = 1.4   # FWHM against sources of its brightness above which it counts as extended
 ARCHIVE = 'https://alasky.cds.unistra.fr/hips-image-services/hips2fits'
 
 
@@ -718,9 +733,17 @@ def _image_cut(path, ra, dec, half=CUT, wcs_from=None, wcs=None):
         x, y = int(round(float(x))), int(round(float(y)))
         if not (0 <= x < d.shape[1] and 0 <= y < d.shape[0]):
             return None
+        # always the full square with the place in its centre: what the chip does not cover is
+        # blank (NaN), so the circle and the archive's view stay on the place at the chip's edge
+        cut = np.full((2 * half + 1, 2 * half + 1), np.nan)
         y0, x0 = max(0, y - half), max(0, x - half)
-        cut = d[y0:y + half + 1, x0:x + half + 1].astype(float)
-        return cut, w[y0:y + half + 1, x0:x + half + 1]
+        y1, x1 = min(d.shape[0], y + half + 1), min(d.shape[1], x + half + 1)
+        cut[y0 - (y - half):y1 - (y - half), x0 - (x - half):x1 - (x - half)] = d[y0:y1, x0:x1]
+        wc = w.deepcopy()
+        wc.wcs.crpix = wc.wcs.crpix - np.array([x - half, y - half])
+        if wc.sip is not None:
+            wc.sip = type(wc.sip)(wc.sip.a, wc.sip.b, wc.sip.ap, wc.sip.bp, wc.wcs.crpix)
+        return cut, wc
 
 
 def archive_cut(c, wcs, shape, path):
@@ -834,7 +857,8 @@ def plot_cutouts(c, obs, out, n, j, nmax=CUT_FRAMES):
         i0 = 1
     for a, (kind, cut, title) in zip(ax[i0:], panels):
         lo, hi = np.nanpercentile(cut, [5, 99.5])
-        a.imshow(cut, origin='lower', cmap='gray_r', vmin=lo, vmax=hi)
+        cm = plt.get_cmap('gray_r').copy(); cm.set_bad('#d8e4f0')       # off the chip
+        a.imshow(cut, origin='lower', cmap=cm, vmin=lo, vmax=hi)
         a.add_patch(plt.Circle((cut.shape[1] / 2 - 0.5, cut.shape[0] / 2 - 0.5), 4, fill=False, color='r', lw=1))
         a.set_title(title, fontsize=9)
     for a in ax:
@@ -886,6 +910,18 @@ def build(paths, out):
                 c['known'] = num['known']
             per_obs.append((o, rows, fields[o.path], gi, ev, num))
         gev = global_evidence(c, obs_list)
+        # extended in more than one observation: an extended object (a galaxy, or something on one),
+        # its width no argument against reality, and no magnitude of ours comparable with a survey's
+        ext = [p[0].label for p in per_obs if (p[5].get('fwhm_ratio') or 0) > EXTENDED]
+        sharp = [p[0].label for p in per_obs if 0 < (p[5].get('fwhm_ratio') or 0) <= 1.2]
+        if len(ext) >= 2 and len(ext) > len(sharp):
+            for p in per_obs:
+                p[4][:] = [(0, w, t + ' – as in the others: extended', k) if w.endswith(': width') and sg < 0
+                           else (sg, w, t, k) for sg, w, t, k in p[4]]
+            gev.append((1, 'extended', f"wider than stars in {', '.join(ext)}: an extended object (a galaxy, or a "
+                        f"source on one); our aperture magnitudes cannot be compared with a survey's", 'real'))
+            gev.append((0, 'extended', 'a transient on a galaxy is possible: the nucleus or an offset point source '
+                        'would show as a change against the galaxy, not as the galaxy itself', 'new'))
         it = dict(n=n, c=c, gi=gi, gev=gev, per_obs=per_obs, cuts=[],
                   ndet={o.label: sum(r['det'] for r in rows) for o, rows, *_ in per_obs},
                   nall={o.label: len(rows) for o, rows, *_ in per_obs})
