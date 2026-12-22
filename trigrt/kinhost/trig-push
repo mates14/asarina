@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""trig-push - send a kinseries observation from the machine that made it (D50: lascaux50, SBT:
+lascaux) to zeus, where hog's trigger web (trigweb) and the event's evidence page (trigev) are made.
+
+  ~/kinseries/step-hook:  exec <asarina>/trigrt/kinhost/trig-push "$1" >> ~/kinseries/trig-push.log 2>&1
+  by hand, a rerun:       trig-push --arch [--no-publish] ~/trigger-rerun/d50/kin/obs/*
+
+What goes: the observation directory (report, series, steps, frames while they exist, proj) and
+every catalogue its series/*.json names (phdb).  On zeus, in the site's root (~/proc/<site>):
+  real time   kin/obs/<obs>/            catalogues under their path relative to $HOME
+  --arch      arch/<site>/kin/obs/<obs>/  catalogues relative to the rerun's root (phdb/...)
+then 'trig-publish' there: trigweb add (rt/ or arch/) and trigev update (the evidence page).
+
+The key is ~/.ssh/id_trig_zeus, forced on zeus to trigrt/zeus/trig-push-gate <site root>
+(rrsync, write only, into the root; trig-publish).  Settings: ~/.config/asarina/trig-push.conf
+  site = d50            (d50, sbt)
+  host = zeus.asu.cas.cz
+  key  = ~/.ssh/id_trig_zeus
+Only the standard library.
+"""
+import argparse, fcntl, glob, json, os, subprocess, sys, tempfile, time
+
+HOME = os.path.expanduser('~')
+HOMES = (HOME, '/storage/home/' + os.path.basename(HOME), '/home/' + os.path.basename(HOME))
+
+
+def log(msg):
+    print(time.strftime('%y-%m-%d %H:%M:%S'), 'trig-push:', msg, flush=True)
+
+
+def conf():
+    c = dict(site=None, host='zeus.asu.cas.cz', key='~/.ssh/id_trig_zeus')
+    p = os.path.join(HOME, '.config', 'asarina', 'trig-push.conf')
+    try:
+        for ln in open(p):
+            ln = ln.split('#', 1)[0].strip()
+            if '=' in ln:
+                k, v = (x.strip() for x in ln.split('=', 1))
+                c[k] = v
+    except OSError:
+        pass
+    c['key'] = os.path.expanduser(c['key'])
+    return c
+
+
+def find(p, root):
+    """Where a recorded path is on this machine: as recorded, else its longest tail under the run's
+    root or the home (a run moved here from elsewhere)."""
+    if p and os.path.exists(p):
+        return p
+    parts = (p or '').strip('/').split('/')
+    for base in (root, HOME):
+        for i in range(len(parts) - 1):
+            q = os.path.join(base, *parts[i:])
+            if os.path.exists(q):
+                return q
+    return None
+
+
+def rel(p, root):
+    """The catalogue's path on zeus, relative to the site root's run directory."""
+    for base in (root,) + HOMES:
+        if base and p.startswith(base.rstrip('/') + '/'):
+            return p[len(base.rstrip('/')) + 1:]
+    return None
+
+
+def push(obs, c, arch, publish):
+    obs = os.path.abspath(obs.rstrip('/'))
+    name = os.path.basename(obs)
+    root = obs.split('/kin/obs/')[0] if '/kin/obs/' in obs else None
+    dest = f"arch/{c['site']}" if arch else ''
+    destobs = f"{dest + '/' if dest else ''}kin/obs/{name}"
+    ssh = os.environ.get('TRIG_PUSH_SSH') or \
+        f"ssh -i {c['key']} -o BatchMode=yes -o ConnectTimeout=20 -o IdentitiesOnly=yes"
+    cats = set()
+    for p in glob.glob(os.path.join(obs, 'series', '*.json')):
+        try:
+            r = json.load(open(p))
+        except (OSError, ValueError):
+            continue
+        q = find(r.get('ecsv'), root)
+        if q:
+            rp = rel(q, root if arch else None)
+            if rp:
+                cats.add(rp if not arch else rp)
+    # the observation
+    cmd = ['rsync', '-a', '--mkpath', '--exclude', 'tmp/', '--exclude', '*.tmp', '-e', ssh, obs + '/', f"{c['host']}:{destobs}/"]
+    r = subprocess.run(cmd)
+    if r.returncode:
+        log(f'{name}: rsync of the observation failed ({r.returncode})')
+        return r.returncode
+    # its catalogues (relative to the run root for a rerun, to the home for real time)
+    if cats:
+        base = root if arch else HOME
+        with tempfile.NamedTemporaryFile('w', suffix='.list', delete=False) as f:
+            f.write('\n'.join(sorted(cats)) + '\n')
+        try:
+            r = subprocess.run(['rsync', '-a', '--files-from', f.name, '-e', ssh, base + '/',
+                                f"{c['host']}:{dest + '/' if dest else '.'}"])
+        finally:
+            os.unlink(f.name)
+        if r.returncode:
+            log(f'{name}: rsync of {len(cats)} catalogues failed ({r.returncode})')
+            return r.returncode
+    if publish:
+        r = subprocess.run(ssh.split() + [c['host'], 'trig-publish', 'arch' if arch else 'rt', destobs])
+        if r.returncode:
+            log(f'{name}: trig-publish failed ({r.returncode})')
+            return r.returncode
+    log(f"{name}: pushed to {c['host']}:{destobs} with {len(cats)} catalogues" + ('' if publish else ', not published'))
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--arch', action='store_true', help='a rerun: into arch/<site>/ on zeus')
+    ap.add_argument('--no-publish', action='store_true', help='copy only (a bulk copy: build the pages on zeus after)')
+    ap.add_argument('obs', nargs='+')
+    a = ap.parse_args(argv)
+    c = conf()
+    if not c['site'] or not (os.path.exists(c['key']) or os.environ.get('TRIG_PUSH_SSH')):
+        log(f"no site in ~/.config/asarina/trig-push.conf or no key {c['key']}: nothing sent")
+        return 0
+    rc = 0
+    for o in a.obs:
+        if not os.path.exists(os.path.join(o, 'report', 'report.json')):
+            continue
+        with open(os.path.join(HOME, '.trig-push.lock'), 'w') as lk:   # one push at a time
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            rc = push(o, c, a.arch, not a.no_publish) or rc
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())

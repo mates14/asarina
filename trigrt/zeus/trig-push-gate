@@ -1,0 +1,14 @@
+#!/bin/sh
+# trig-push-gate ROOT - forced command of a kinseries machine's key (D50 lascaux50, SBT lascaux)
+# in ~/.ssh/authorized_keys:
+#   command="/storage/home/mates/asarina/trigrt/zeus/trig-push-gate /storage/home/mates/proc/d50",no-pty,no-port-forwarding,no-agent-forwarding,no-X11-forwarding <key>
+# allows: rsync into ROOT (rrsync, writes only), trig-publish KIND OBS (in ROOT).  See kinhost/trig-push.
+R=$1
+B=$(dirname "$(readlink -f "$0")")
+[ -d "$R" ] || { echo "trig-push-gate: no site root $R" >&2; exit 1; }
+set -- $SSH_ORIGINAL_COMMAND
+case "$1" in
+  rsync)        exec /usr/bin/rrsync -wo -no-lock "$R" ;;
+  trig-publish) shift; exec "$B/trig-publish" "$R" "$@" ;;
+  *) echo "trig-push-gate: not allowed: $SSH_ORIGINAL_COMMAND" >&2; exit 1 ;;
+esac

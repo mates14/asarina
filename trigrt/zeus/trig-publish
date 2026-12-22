@@ -1,0 +1,16 @@
+#!/bin/sh
+# trig-publish ROOT KIND OBS - an observation pushed into ROOT (OBS relative to it): its report into
+# hog's trigger web (trigweb add, rt/ or arch/), then its event's evidence page (trigev, detached).
+R=$1; K=$2; O=$3
+case "$K" in rt) A= ;; arch) A=--arch ;; *) echo "trig-publish: kind rt or arch" >&2; exit 1 ;; esac
+case "$O" in
+  kin/obs/*|arch/*/kin/obs/*) ;;
+  *) echo "trig-publish: not an observation: $O" >&2; exit 1 ;;
+esac
+case "$O" in *..*|*/|*' '*) echo "trig-publish: bad path $O" >&2; exit 1 ;; esac
+[ -f "$R/$O/report/report.json" ] || { echo "trig-publish: no report in $R/$O" >&2; exit 1; }
+B=$(dirname "$(readlink -f "$0")")
+cd /tmp || exit 1
+python3 "$B/../../asarina/pipeline/trigweb.py" add $A "$R/$O" >> "$R/trigweb.log" 2>&1
+python3 -m asarina.pipeline.trigev update --background "$R/$O" >> "$R/trigev.log" 2>&1
+exit 0
