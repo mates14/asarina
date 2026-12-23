@@ -27,7 +27,9 @@ WORK = os.environ.get('TRIGEV_WORK', os.path.join(HOME, 'proc', 'trigev'))
 ROOTS = [('rt', '~/proc/*/kin/obs/*'), ('rt', '~/fram-ll/kin/obs/*'),
          ('arch', '~/proc/*/arch/*/kin/obs/*'), ('arch', '~/fram-ll/arch/kin/obs/*')]
 TRIGLISTS = ['~/proc/*/triggers*.dat', '~/proc/*/arch/triggers*.dat', '~/fram-ll/triggers*.dat']
-SAME_T0 = 120          # s: the telescopes' triggers of one event (as trigweb's events)
+SAME_T0 = 120
+MEM_GB = float(os.environ.get('TRIGEV_MEM_GB', 6))   # one build's address space: fail, not swamp zeus
+                                                     # (12-23: a 12-observation SBT mosaic, zeus rebooted)          # s: the telescopes' triggers of one event (as trigweb's events)
 KINDS = ('rt', 'arch')
 TRIGWEB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'trigweb.py')
 
@@ -280,7 +282,11 @@ def run_one(slug, kind, force=False):
     os.makedirs(os.path.dirname(logp), exist_ok=True)
     cmd = ['nice', '-n', '10', sys.executable, '-m', 'asarina.pipeline.trigev', 'build', slug, kind] + (['--force'] if force else [])
     with open(logp, 'w') as f:
-        r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd='/tmp',     # one thread each
+        def cap():
+            import resource
+            lim = int(MEM_GB * 2**30)
+            resource.setrlimit(resource.RLIMIT_AS, (lim, lim))
+        r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, cwd='/tmp', preexec_fn=cap,  # one thread each
                            env=dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1'))
     if r.returncode:
         log(f'{slug} {kind}: failed ({r.returncode}), see {logp}')
