@@ -359,7 +359,11 @@ class Field:
 def _wfit(x, y, e):
     w = 1 / np.maximum(e, 0.005) ** 2
     A = np.c_[np.ones_like(x), x]
-    C = np.linalg.inv(A.T @ (A * w[:, None]))
+    M = A.T @ (A * w[:, None])
+    if len(x) < 2 or np.ptp(x) == 0 or abs(np.linalg.det(M)) < 1e-12 * max(M[0, 0] * M[1, 1], 1e-300):
+        # no spread in x (one time, one airmass): the mean, no slope to speak of
+        return np.array([np.sum(w * y) / np.sum(w), 0.0]), np.array([np.sum(w) ** -0.5, np.inf])
+    C = np.linalg.inv(M)
     p = C @ (A.T @ (w * y))
     return p, np.sqrt(np.diag(C))
 
