@@ -46,13 +46,14 @@ MAX_FWHM = 4.0          # x the frame's median FWHM_IMAGE: faults (~1%); FWHM of
 # frame quality (img.quality bits).  Only HARD (failed fits) drops a frame's obs at load:
 # MAG_CALIB is calibrated per frame, so a thin cloud costs depth, not truth, and where the
 # clear-sky zero point is at a given time is hard to say automatically (by eye on a plot
-# it is easy) - Q_CLOUDY and Q_SHALLOW are for the queries to filter, and can be redone.
-Q_CLOUDY = 1            # zero point well below the clear sky
+# it is easy) - Q_CLOUDY is for the queries to filter, and can be redone.
+Q_CLOUDY = 1            # the zero point jitters: clouds in the field (zp_jitter)
 Q_PHOT = 2              # photometric fit failed or loose
 Q_AST = 4               # astrometry not OK
-Q_SHALLOW = 8           # limit well above the clear-sky limit
-CLOUD_DZP = 0.5         # mag below the clear-sky zero point
-SHALLOW_DLIM = 1.0
+CLOUD_WINDOW = 11       # frames (~2.5 min)
+CLOUD_GAP = 10 / 1440   # days: a longer pause starts a new run
+MAX_JITTER = 0.05       # mag; clear nights 0.01-0.02 (90% < 0.04), cloud 0.04-0.14 and up
+                        # (2026-12-26, eleven nights the user knew)
 MAX_DMAGZERO = 0.08
 Q_ZP = 16               # MAGZERO < MIN_MAGZERO: never a good frame (usually 18-18.5)
 MIN_MAGZERO = 17.0
@@ -197,34 +198,59 @@ def cmd_frames(args):
 
 # --- quality -------------------------------------------------------------------------
 
+def zp_jitter(jd, zp, k=CLOUD_WINDOW, gap=CLOUD_GAP):
+    """Robust scatter (1.48 MAD) of the zero point over the k frames around each frame, in
+    runs of frames without a gap longer than `gap` days.  A cloud never leaves the zero
+    point alone; a clear sky (or a uniform haze, which costs only depth) does."""
+    out = np.full(len(zp), np.nan)
+    cut = np.flatnonzero(np.diff(jd) > gap) + 1
+    h = k // 2
+    for s in np.split(np.arange(len(zp)), cut):
+        z = zp[s]
+        for j in range(len(s)):
+            w = z[max(0, j - h):j + h + 1]
+            w = w[np.isfinite(w)]
+            if len(w) >= 5:
+                out[s[j]] = 1.48 * np.median(np.abs(w - np.median(w)))
+    return out
+
+
 def cmd_quality(args):
-    """Clear sky per camera and calendar month: the 90th percentile of the zero point and
-    of the limit over the month's frames with good fits (a month has clear nights; a night
-    may have none)."""
+    """img.quality's Q_CLOUDY from the zero point's jitter, night by night; and the night
+    table (the cloudy fraction; the verdict column is for a person)."""
     db = connect()
     cur = db.cursor()
-    cur.execute("""
-        WITH ref AS (
-          SELECT camconf, date_trunc('month', night) AS m,
-                 percentile_cont(0.9) WITHIN GROUP (ORDER BY magzero) AS zp,
-                 percentile_cont(0.9) WITHIN GROUP (ORDER BY limmag) AS lim,
-                 count(*) AS n
-          FROM img WHERE phqual = 'OK' AND astqual = 'OK' AND magzero IS NOT NULL
-          GROUP BY 1, 2)
-        UPDATE img SET zpref = ref.zp, limref = ref.lim,
-          quality = (CASE WHEN img.magzero IS NULL OR img.magzero < ref.zp - %s THEN %s ELSE 0 END)
-                  | (CASE WHEN img.phqual IS DISTINCT FROM 'OK' OR img.dmagzero IS NULL
-                              OR img.dmagzero > %s THEN %s ELSE 0 END)
-                  | (CASE WHEN img.astqual IS DISTINCT FROM 'OK' THEN %s ELSE 0 END)
-                  | (CASE WHEN img.limmag IS NULL OR img.limmag < ref.lim - %s THEN %s ELSE 0 END)
-        FROM ref WHERE img.camconf IS NOT DISTINCT FROM ref.camconf
-                   AND date_trunc('month', img.night) = ref.m""",
-                (CLOUD_DZP, Q_CLOUDY, MAX_DMAGZERO, Q_PHOT, Q_AST, SHALLOW_DLIM, Q_SHALLOW))
-    logger.info(f'quality: {cur.rowcount} frames')
-    db.commit()
-    cur.execute("""SELECT quality, count(*) FROM img GROUP BY 1 ORDER BY 1""")
-    for q, n in cur.fetchall():
-        print(f'  quality {q:3d}: {n}')
+    cur.execute("SELECT DISTINCT night FROM img ORDER BY 1")
+    for (night,) in cur.fetchall():
+        cur.execute("""SELECT id, jd, magzero, quality FROM img WHERE night = %s
+                       AND NOT (quality & %s)::bool ORDER BY jd""", (night, HARD))
+        r = cur.fetchall()
+        if not r:
+            continue
+        ids = [x[0] for x in r]
+        jd = np.array([x[1] for x in r], float)
+        zp = np.array([np.nan if x[2] is None else x[2] for x in r], float)
+        jit = zp_jitter(jd, zp)
+        cloudy = ~(jit <= MAX_JITTER)          # nan (too few neighbours) counts as cloudy
+        cur.execute("CREATE TEMP TABLE IF NOT EXISTS q (id integer, jitter real, c boolean)")
+        cur.execute("TRUNCATE q")
+        NUL = '\\N'
+        buf = io.StringIO(''.join('%d\t%s\t%s\n' % (i, NUL if not np.isfinite(j) else '%.4f' % j, 't' if c else 'f')
+                                  for i, j, c in zip(ids, jit, cloudy)))
+        cur.copy_from(buf, 'q', columns=('id', 'jitter', 'c'))
+        cur.execute("""UPDATE img SET zpjitter = q.jitter,
+                         quality = (img.quality & ~%s) | (CASE WHEN q.c THEN %s ELSE 0 END)
+                       FROM q WHERE img.id = q.id""", (Q_CLOUDY, Q_CLOUDY))
+        cur.execute("""INSERT INTO night (night, nframes, cloudy, zp, jitter)
+                       SELECT night, count(*), avg((quality & %s <> 0)::int),
+                              percentile_cont(0.5) WITHIN GROUP (ORDER BY magzero),
+                              percentile_cont(0.5) WITHIN GROUP (ORDER BY zpjitter)
+                       FROM img WHERE night = %s GROUP BY night
+                       ON CONFLICT (night) DO UPDATE SET nframes = EXCLUDED.nframes,
+                         cloudy = EXCLUDED.cloudy, zp = EXCLUDED.zp, jitter = EXCLUDED.jitter""",
+                    (Q_CLOUDY | HARD, night))
+        db.commit()
+        logger.info(f'{night}: {len(r)} frames, cloudy {cloudy.mean():.0%}')
 
 
 # --- pass 2: obs ------------------------------------------------------------------------
@@ -294,11 +320,7 @@ def cmd_stats(args):
     print(tot)
     if zps:
         z = np.array([x[1] for x in zps]); dz = np.array([x[2] for x in zps]); lim = np.array([x[3] for x in zps])
-        ref, lref = np.nanpercentile(z, 90), np.nanpercentile(lim, 90)
-        print(f'zero point: 90th pct {ref:.2f}, median {np.nanmedian(z):.2f}; '
-              f'cloudy (< ref-{CLOUD_DZP}): {(z < ref - CLOUD_DZP).mean():.1%}; '
-              f'dmagzero > {MAX_DMAGZERO}: {(dz > MAX_DMAGZERO).mean():.1%}; '
-              f'shallow (lim < {lref:.2f}-{SHALLOW_DLIM}): {(lim < lref - SHALLOW_DLIM).mean():.1%}')
+        print(f'zero point: median {np.nanmedian(z):.2f}')
         for pc in (5, 25, 50, 75, 95):
             print(f'  zp p{pc}: {np.nanpercentile(z, pc):.2f}  lim p{pc}: {np.nanpercentile(lim, pc):.2f}'
                   f'  dmagzero p{pc}: {np.nanpercentile(dz, pc):.3f}')
