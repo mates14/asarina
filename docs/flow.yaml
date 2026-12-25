@@ -76,13 +76,13 @@ nodes:
 
   - id: ll-grab
     host: tel
-    label: fram-ll-grab, fram-ll-upload (LL)
+    label: trig-grab, trig-upload (LL)
     flow: trigger
-    what: NF4 frames of trigger targets to ~/spool/ll, end marker at the next OBSID; fpack, rsync to zeus
+    what: the same programs as ORM, settings ~/etc/trigrt.conf (sites/ll/telescope.conf); since 2026-12-25
     start: frame (first line of /etc/rts2/img_process on fram-pc)
-    code: zeus:~/fram-ll/fram-pc/ (canonical copies; the user installs them)
+    code: asarina/trigrt/telescope/
     to:
-      ll-frame: rsync + ssh, key id_fram_zeus forced to ~/fram-ll/bin/fram-ll-gate
+      ll-frame: rsync + ssh, key id_trig_zeus forced to trigrt/zeus/trig-gate ~/proc/ll
 
   - id: makak-live
     host: tel
@@ -236,22 +236,24 @@ nodes:
 
   - id: ll-frame
     host: zeus
-    label: fram-ll-frame, kinseries (LL)
+    label: trig-frame, kinseries (LL)
     flow: trigger
-    what: imgproc and kinseries of LL; to move to trigrt (~/proc/ll is ready)
-    start: frame (fram-ll-gate)
-    code: ~/fram-ll/bin/ (trigrt/legacy/fram-ll in the repo)
-    out: ~/fram-ll/kin/obs/<obs>/
+    what: imgproc of each pushed frame, then the kinseries steps (trigrt, as ORM; the old ~/fram-ll chain retired 2026-12-25, its archive ~/fram-ll/arch kept)
+    start: frame (trig-gate)
+    code: asarina/trigrt/zeus/trig-frame; sites/ll
+    out: ~/proc/ll/kin/obs/<obs>/
+    log: ~/proc/ll/log/
     to:
-      ll-deep: step hook ~/fram-ll/kin/step-hook
+      ll-deep: step hook ~/proc/ll/kin/step-hook
 
   - id: ll-deep
     host: zeus
-    label: fram-ll-deep (LL)
+    label: trig-deep (LL)
     flow: trigger
-    what: deep search, the page in rt/ll-<target>/
+    what: the deep search, the page in rt/ll-<target>/
     start: step
-    log: ~/fram-ll/deep.log
+    code: asarina/trigrt/zeus/trig-deep.py
+    log: ~/proc/ll/deep.log
     to:
       trigweb: trigweb add, catalog
       trigev: trigev update (same hook)
