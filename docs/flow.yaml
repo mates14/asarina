@@ -26,7 +26,7 @@ hosts:
     note: rts2 of D50, asarina with /etc/asarina/config (kinseries_dir ~/kinseries)
   - id: l
     label: lascaux (SBT)
-    note: rts2 of SBT, the GCN mail, Telegram and the AI (claude -p in ~/gcn)
+    note: rts2 of SBT; the GCN mail and the AI (claude -p in ~/gcn), to move to zeus; trigger pages retired 2026-12-25
   - id: g
     label: g (raw archive)
     note: read only for us
@@ -115,7 +115,6 @@ nodes:
     log: ~/kinseries/kinseries.log
     to:
       d-push: step hook ~/kinseries/step-hook
-      l-trigweb-old: trigreport publish, key ~/.ssh/l50 (rrsync -wo ~/public_html/)
 
   - id: d-push
     host: d
@@ -159,7 +158,6 @@ nodes:
     log: ~/kinseries/kinseries.log
     to:
       l-push: step hook ~/kinseries/step-hook
-      l-trigweb-old: trigreport publish (local copy)
 
   - id: l-push
     host: l
@@ -170,16 +168,6 @@ nodes:
     log: ~/kinseries/trig-push.log
     to:
       publish: rsync + ssh, key id_trig_zeus forced to trig-push-gate ~/proc/sbt
-
-  - id: l-trigweb-old
-    host: l
-    label: old trigger pages + Telegram scan
-    flow: notify
-    what: ~/public_html/trigger (pages to be removed); cron every minute notifies new results to Telegram
-    start: cron (trigreport scan, every minute)
-    log: ~/trigreport-scan.log
-    to:
-      telegram: Telegram bot (~/gcn/config.json)
 
   - id: gcn-mail
     host: l
@@ -206,7 +194,7 @@ nodes:
     host: l
     label: lascaux web
     flow: makak
-    what: https://lascaux.asu.cas.cz/m/ (Makak pages; the old trigger pages)
+    what: https://lascaux.asu.cas.cz/m/ (Makak pages; trigger/ only points to hog)
     start: service
 
   # ---------------------------------------------------------------- g
@@ -314,6 +302,7 @@ nodes:
     out: ~/public_html/trigger/
     to:
       hog-web: the same directory (NFS)
+      telegram: trigreport scan-web after each catalogue (real time only; ~/.config/asarina/telegram.json)
 
   - id: makak-reproc
     host: zeus
