@@ -54,11 +54,13 @@ Q_SHALLOW = 8           # limit well above the clear-sky limit
 CLOUD_DZP = 0.5         # mag below the clear-sky zero point
 SHALLOW_DLIM = 1.0
 MAX_DMAGZERO = 0.08
-HARD = Q_PHOT | Q_AST
+Q_ZP = 16               # MAGZERO < MIN_MAGZERO: never a good frame (usually 18-18.5)
+MIN_MAGZERO = 17.0
+HARD = Q_PHOT | Q_AST | Q_ZP
 
 META = {'FITSFILE': str, 'JD': float, 'EXPTIME': float, 'MAGZERO': float, 'DMAGZERO': float,
         'MAGLIMIT': float, 'FWHM': float, 'BGSIGMA': float, 'PHQUAL': str, 'ASTQUAL': str,
-        'CAMCONF': str, 'CTRRA': float, 'CTRDEC': float}
+        'CAMCONF': str, 'CTRRA': float, 'CTRDEC': float, 'WSSRNDF': float, 'IDNUM': int}
 _meta_re = re.compile(r"^# - \{([A-Za-z0-9_-]+): (.*)\}\s*$")
 COLS = ('ALPHA_J2000', 'DELTA_J2000', 'MAG_CALIB', 'MAGERR_CALIB', 'FLAGS', 'ELLIPTICITY', 'FWHM_IMAGE')
 
@@ -157,7 +159,8 @@ def cmd_frames(args):
             rows.append((_name(meta, p), _night_date(night), meta['JD'], meta.get('EXPTIME'),
                          meta.get('MAGZERO'), meta.get('DMAGZERO'), meta.get('MAGLIMIT'),
                          meta.get('FWHM'), meta.get('BGSIGMA'), meta.get('CAMCONF'),
-                         meta.get('PHQUAL'), meta.get('ASTQUAL'), meta.get('CTRRA'), meta.get('CTRDEC')))
+                         meta.get('PHQUAL'), meta.get('ASTQUAL'), meta.get('CTRRA'), meta.get('CTRDEC'),
+                         meta.get('WSSRNDF'), meta.get('IDNUM')))
         buf = io.StringIO()
         for r in rows:
             buf.write('\t'.join(r'\N' if v is None or (isinstance(v, float) and not math.isfinite(v))
@@ -165,26 +168,29 @@ def cmd_frames(args):
         buf.seek(0)
         cur.execute("""CREATE TEMP TABLE IF NOT EXISTS f (name text, night date, jd float8,
                          exptime real, magzero real, dmagzero real, limmag real, fwhm real,
-                         bgsigma real, camconf text, phqual text, astqual text, ctrra real, ctrdec real)""")
+                         bgsigma real, camconf text, phqual text, astqual text, ctrra real, ctrdec real,
+                         wssrndf real, idnum integer)""")
         cur.execute("TRUNCATE f")
         cur.copy_from(buf, 'f', columns=('name', 'night', 'jd', 'exptime', 'magzero', 'dmagzero',
                                          'limmag', 'fwhm', 'bgsigma', 'camconf', 'phqual', 'astqual',
-                                         'ctrra', 'ctrdec'))
+                                         'ctrra', 'ctrdec', 'wssrndf', 'idnum'))
         cur.execute("""INSERT INTO img (name, night, jd, exptime, magzero, dmagzero, limmag, fwhm,
-                              bgsigma, camconf, phqual, astqual, ctrra, ctrdec, quality)
+                              bgsigma, camconf, phqual, astqual, ctrra, ctrdec, wssrndf, idnum, quality)
                        SELECT name, night, jd, exptime, magzero, dmagzero, limmag, fwhm,
-                              bgsigma, camconf, phqual, astqual, ctrra, ctrdec,
+                              bgsigma, camconf, phqual, astqual, ctrra, ctrdec, wssrndf, idnum,
                               (CASE WHEN phqual IS DISTINCT FROM 'OK' OR dmagzero IS NULL
                                          OR dmagzero > %s THEN %s ELSE 0 END)
-                            | (CASE WHEN astqual IS DISTINCT FROM 'OK' THEN %s ELSE 0 END) FROM f
+                            | (CASE WHEN astqual IS DISTINCT FROM 'OK' THEN %s ELSE 0 END)
+                            | (CASE WHEN magzero IS NULL OR magzero < %s THEN %s ELSE 0 END) FROM f
                        ON CONFLICT (name) DO UPDATE SET night=EXCLUDED.night, jd=EXCLUDED.jd,
                          exptime=EXCLUDED.exptime, magzero=EXCLUDED.magzero,
                          dmagzero=EXCLUDED.dmagzero, limmag=EXCLUDED.limmag, fwhm=EXCLUDED.fwhm,
                          bgsigma=EXCLUDED.bgsigma, camconf=EXCLUDED.camconf,
                          phqual=EXCLUDED.phqual, astqual=EXCLUDED.astqual,
                          ctrra=EXCLUDED.ctrra, ctrdec=EXCLUDED.ctrdec,
+                         wssrndf=EXCLUDED.wssrndf, idnum=EXCLUDED.idnum,
                          quality=(img.quality & ~%s) | EXCLUDED.quality""",
-                    (MAX_DMAGZERO, Q_PHOT, Q_AST, HARD))
+                    (MAX_DMAGZERO, Q_PHOT, Q_AST, MIN_MAGZERO, Q_ZP, HARD))
         db.commit()
         logger.info(f'{night}: {len(rows)} frames')
 
