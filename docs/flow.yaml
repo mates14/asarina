@@ -92,7 +92,7 @@ nodes:
     start: frame
     code: asarina/makak (deploy.sh to ~/asarina+makak)
     to:
-      makak-web: rrsync -wo ~/public_html/makak on zeus (and lascaux until hog serves it)
+      makak-web: rrsync -wo ~/public_html/makak on zeus
       makak-hips: sky map tiles (hog pulls, rrsync -ro /storage/makak-skymap)
 
   # ---------------------------------------------------------------- d (D50)
@@ -196,7 +196,7 @@ nodes:
     host: l
     label: lascaux web
     flow: makak
-    what: https://lascaux.asu.cas.cz/m/ (Makak pages until hog serves them; trigger/ only points to hog)
+    what: https://lascaux.asu.cas.cz/m/ (makak/ and trigger/ only point to hog)
     start: service
 
   # ---------------------------------------------------------------- g

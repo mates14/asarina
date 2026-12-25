@@ -25,7 +25,7 @@ directory: state, ECSVs, nightly summaries, the graph) and on zeus/hog. It produ
   change, `web/makak-plot.sh` (zeus's makak-reloaded graph, since 2026-10-27) draws
   zeropoint, sky brightness, CLOUD (TEMP_DIFF from D50's `/var/log/rts2-meteo-*.log`)
   and temperatures, and uploads `makak/makak.png`, `makak/mrpng/mrYYYYMMDD.png` and
-  `makak/dat/mrYYYYMMDD.dat` to zeus:~/public_html/makak (served by hog as /makak; also to lascaux until hog serves it). The old graph and its files are in
+  `makak/dat/mrYYYYMMDD.dat` to zeus:~/public_html/makak (served by hog as https://hog.asu.cas.cz/makak/). The old graph and its files are in
   `~/old/makak-web-legacy` on morpheus.
 - `deploy.sh code|files|units`: the code is a `git pull` of main (asarina and pyrt
   are editable installs: `~/src` on morpheus, `~/asarina` and `~/pyrt` in zeus's and

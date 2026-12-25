@@ -133,8 +133,8 @@ END
 rm -f cloud$$.dat
 
 # the web: zeus:~/public_html/makak, served by hog as https://hog.asu.cas.cz/makak/ (2026-12-25);
-# lascaux too until hog serves it.  Each host's key allows only rrsync -wo into its makak dir.
-WEB_HOSTS=${MAKAK_WEB_HOSTS:-zeus.asu.cas.cz lascaux.asu.cas.cz}
+# (lascaux retired the same day).  Each host's key allows only rrsync -wo into its makak dir.
+WEB_HOSTS=${MAKAK_WEB_HOSTS:-zeus.asu.cas.cz}
 if [ -z "$NOUPLOAD" ]; then
 	# rrsync -wo refuses a renaming upload (src:dst-name: "could not make way for new
 	# regular file: 4"), so upload a copy by its name
