@@ -112,6 +112,21 @@ SCHEMA = {
 }
 
 
+CLAUDE_TOKEN = '~/.config/asarina/claude-token'    # claude setup-token's long-lived token (zeus), if any
+
+
+def _cli_env():
+    """claude -p's environment: the long-lived token from CLAUDE_TOKEN when the caller has none (a
+    step hook or cron does not read the login shell); else claude's own login (~/.claude)."""
+    env = dict(os.environ)
+    p = os.path.expanduser(CLAUDE_TOKEN)
+    if not env.get('CLAUDE_CODE_OAUTH_TOKEN') and os.path.exists(p):
+        tok = open(p).read().strip()
+        if tok:
+            env['CLAUDE_CODE_OAUTH_TOKEN'] = tok
+    return env
+
+
 def _client(key_file=None):
     import anthropic
     if key_file:
@@ -157,7 +172,7 @@ def judge_cli(claude, model, ev, cand, d, timeout=300):
            '--allowedTools', 'Read', '--restricted', '--strict-mcp-config', '--no-session-persistence',
            '--output-format', 'json', '--json-schema', json.dumps(SCHEMA)]
     try:
-        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=d)
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=timeout, cwd=d, env=_cli_env())
     except subprocess.TimeoutExpired:
         return dict(status='unavailable', error=f'no answer in {timeout} s')
     out = (r.stdout or '').strip()
