@@ -289,7 +289,7 @@ nodes:
     label: trigev (evidence per event)
     flow: trigger
     what: every telescope's observations of one trigger together, the evidence for each candidate; one worker, a queue, builds of 6 GB at most
-    start: event (update from the step hooks), manual (all), cron @reboot (work: the queue a reboot cut)
+    start: event (update from the step hooks), manual (all), cron @reboot (trigev work, the queue a reboot cut)
     code: asarina.pipeline.trigev, evidence
     out: ~/public_html/trigger/ev/<T0>/{rt,arch}/
     log: ~/proc/trigev/ (update.log, log/<event>.<kind>.log)
