@@ -132,10 +132,16 @@ plot "$dfile" u 3:(\$2<150?\$2:NaN) pt 7 t "sigma(T)", D(x)
 END
 rm -f cloud$$.dat
 
+# the web: zeus:~/public_html/makak, served by hog as https://hog.asu.cas.cz/makak/ (2026-12-25);
+# lascaux too until hog serves it.  Each host's key allows only rrsync -wo into its makak dir.
+WEB_HOSTS=${MAKAK_WEB_HOSTS:-zeus.asu.cas.cz lascaux.asu.cas.cz}
 if [ -z "$NOUPLOAD" ]; then
-	rsync mr$night.png lascaux.asu.cas.cz:mrpng/
-	# lascaux's rrsync -wo refuses a renaming upload (src:dst-name: "could
-	# not make way for new regular file: 4"), so upload a copy by its name
-	mkdir -p up && cp mr$night.png up/makak.png && rsync up/makak.png lascaux.asu.cas.cz:./
-	rsync $file lascaux.asu.cas.cz:dat/
+	# rrsync -wo refuses a renaming upload (src:dst-name: "could not make way for new
+	# regular file: 4"), so upload a copy by its name
+	mkdir -p up && cp mr$night.png up/makak.png
+	for h in $WEB_HOSTS; do
+		rsync mr$night.png $h:mrpng/
+		rsync up/makak.png $h:./
+		rsync $file $h:dat/
+	done
 fi
