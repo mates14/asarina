@@ -88,10 +88,12 @@ nodes:
     host: tel
     label: Makak live (morpheus)
     flow: makak
-    what: the Makak camera's real-time processing and pages
+    what: the Makak camera's real-time processing; the nightly graph (makak-web service, makak-plot.sh)
     start: frame
+    code: asarina/makak (deploy.sh to ~/asarina+makak)
     to:
-      l-web: rrsync -wo ~/public_html/makak on lascaux
+      makak-web: rrsync -wo ~/public_html/makak on zeus (and lascaux until hog serves it)
+      makak-hips: sky map tiles (hog pulls, rrsync -ro /storage/makak-skymap)
 
   # ---------------------------------------------------------------- d (D50)
   - id: d-imgproc
@@ -194,7 +196,7 @@ nodes:
     host: l
     label: lascaux web
     flow: makak
-    what: https://lascaux.asu.cas.cz/m/ (Makak pages; trigger/ only points to hog)
+    what: https://lascaux.asu.cas.cz/m/ (Makak pages until hog serves them; trigger/ only points to hog)
     start: service
 
   # ---------------------------------------------------------------- g
@@ -312,8 +314,10 @@ nodes:
     flow: makak
     what: asarina-reprocess of the whole Makak archive
     start: manual (~/asarina/makak/bin/makak-reprocess.sh start)
-    out: ~/proc/makak/reproc/phdb
+    out: ~/proc/makak/reproc/phdb, map/
     log: ~/proc/makak/reproc/run.log
+    to:
+      makak-hips: the archive's sky map (combined with morpheus's)
 
   - id: calib
     host: zeus
@@ -355,7 +359,19 @@ nodes:
     what: the Makak sky survey tiles
     start: cron 8:00 daily
     code: ~/asarina+makak/bin/makak-hips.sh
+    out: /storage2/reprocess/makak/hips/G (the web's G links there)
     log: /storage2/reprocess/makak/hips.log
+    to:
+      makak-web: G -> /storage2/reprocess/makak/hips/G
+
+  - id: makak-web
+    host: hog
+    label: hog.asu.cas.cz/makak
+    flow: makak
+    what: zeus:~/public_html/makak (the nightly graphs, dat/, the HiPS G), public
+    start: service (Apache alias)
+    to:
+      people: browser
 
   - id: hog-web
     host: hog
