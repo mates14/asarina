@@ -36,11 +36,17 @@ logger = logging.getLogger('makakdb')
 DBNAME = os.environ.get('MAKAKDB', 'makak')
 
 # measurement cuts (obs rows)
-MAX_DMAG = 0.2          # 5 sigma, as lcgen's mates
+MAX_DMAG = 0.156        # 7 sigma
 MAX_FLAGS = 3           # SExtractor: 1 neighbours, 2 blended kept; 4 saturated and up dropped
 MAX_ELL = 0.5           # trails, blends the flags missed
+MAX_FWHM = 4.0          # x the frame's median FWHM_IMAGE: faults (~1%); FWHM of faint stars
+                        # is noisy, 2x the median is common (13%) and not a fault
+                        # (2026-12-25: no trend with the radius nor the magnitude)
 
-# frame cuts (img.quality bits; a frame with any is kept in img without obs)
+# frame quality (img.quality bits).  Only HARD (failed fits) drops a frame's obs at load:
+# MAG_CALIB is calibrated per frame, so a thin cloud costs depth, not truth, and where the
+# clear-sky zero point is at a given time is hard to say automatically (by eye on a plot
+# it is easy) - Q_CLOUDY and Q_SHALLOW are for the queries to filter, and can be redone.
 Q_CLOUDY = 1            # zero point well below the clear sky
 Q_PHOT = 2              # photometric fit failed or loose
 Q_AST = 4               # astrometry not OK
@@ -48,12 +54,13 @@ Q_SHALLOW = 8           # limit well above the clear-sky limit
 CLOUD_DZP = 0.5         # mag below the clear-sky zero point
 SHALLOW_DLIM = 1.0
 MAX_DMAGZERO = 0.08
+HARD = Q_PHOT | Q_AST
 
 META = {'FITSFILE': str, 'JD': float, 'EXPTIME': float, 'MAGZERO': float, 'DMAGZERO': float,
         'MAGLIMIT': float, 'FWHM': float, 'BGSIGMA': float, 'PHQUAL': str, 'ASTQUAL': str,
         'CAMCONF': str, 'CTRRA': float, 'CTRDEC': float}
 _meta_re = re.compile(r"^# - \{([A-Za-z0-9_-]+): (.*)\}\s*$")
-COLS = ('ALPHA_J2000', 'DELTA_J2000', 'MAG_CALIB', 'MAGERR_CALIB', 'FLAGS', 'ELLIPTICITY')
+COLS = ('ALPHA_J2000', 'DELTA_J2000', 'MAG_CALIB', 'MAGERR_CALIB', 'FLAGS', 'ELLIPTICITY', 'FWHM_IMAGE')
 
 
 def _val(s, typ):
@@ -101,7 +108,9 @@ def keep_mask(c):
     m = (np.isfinite(c['MAG_CALIB']) & np.isfinite(c['MAGERR_CALIB'])
          & (c['MAGERR_CALIB'] > 0) & (c['MAGERR_CALIB'] <= MAX_DMAG)
          & (c['FLAGS'] <= MAX_FLAGS) & (c['ELLIPTICITY'] < MAX_ELL)
-         & (np.abs(c['MAG_CALIB']) < 99))
+         & (np.abs(c['MAG_CALIB']) < 99) & (c['FWHM_IMAGE'] > 0))
+    if m.any():
+        m &= c['FWHM_IMAGE'] < MAX_FWHM * np.median(c['FWHM_IMAGE'][m])
     return m
 
 
@@ -162,15 +171,20 @@ def cmd_frames(args):
                                          'limmag', 'fwhm', 'bgsigma', 'camconf', 'phqual', 'astqual',
                                          'ctrra', 'ctrdec'))
         cur.execute("""INSERT INTO img (name, night, jd, exptime, magzero, dmagzero, limmag, fwhm,
-                              bgsigma, camconf, phqual, astqual, ctrra, ctrdec)
+                              bgsigma, camconf, phqual, astqual, ctrra, ctrdec, quality)
                        SELECT name, night, jd, exptime, magzero, dmagzero, limmag, fwhm,
-                              bgsigma, camconf, phqual, astqual, ctrra, ctrdec FROM f
+                              bgsigma, camconf, phqual, astqual, ctrra, ctrdec,
+                              (CASE WHEN phqual IS DISTINCT FROM 'OK' OR dmagzero IS NULL
+                                         OR dmagzero > %s THEN %s ELSE 0 END)
+                            | (CASE WHEN astqual IS DISTINCT FROM 'OK' THEN %s ELSE 0 END) FROM f
                        ON CONFLICT (name) DO UPDATE SET night=EXCLUDED.night, jd=EXCLUDED.jd,
                          exptime=EXCLUDED.exptime, magzero=EXCLUDED.magzero,
                          dmagzero=EXCLUDED.dmagzero, limmag=EXCLUDED.limmag, fwhm=EXCLUDED.fwhm,
                          bgsigma=EXCLUDED.bgsigma, camconf=EXCLUDED.camconf,
                          phqual=EXCLUDED.phqual, astqual=EXCLUDED.astqual,
-                         ctrra=EXCLUDED.ctrra, ctrdec=EXCLUDED.ctrdec""")
+                         ctrra=EXCLUDED.ctrra, ctrdec=EXCLUDED.ctrdec,
+                         quality=(img.quality & ~%s) | EXCLUDED.quality""",
+                    (MAX_DMAGZERO, Q_PHOT, Q_AST, HARD))
         db.commit()
         logger.info(f'{night}: {len(rows)} frames')
 
@@ -233,7 +247,7 @@ def cmd_load(args):
             i, q = f
             nin += n
             kept = 0
-            if q == 0:
+            if not q & HARD:
                 m = keep_mask(c)
                 kept = int(m.sum())
                 for ra, de, mg, dm, fl in zip(c['ALPHA_J2000'][m], c['DELTA_J2000'][m],
@@ -268,6 +282,8 @@ def cmd_stats(args):
             tot['flags'] += int((c['FLAGS'] > MAX_FLAGS).sum())
             tot['dmag'] += int(((c['MAGERR_CALIB'] > MAX_DMAG) | ~np.isfinite(c['MAGERR_CALIB'])).sum())
             tot['ell'] += int((c['ELLIPTICITY'] >= MAX_ELL).sum())
+            tot['fwhm'] = tot.get('fwhm', 0) + int((c['FWHM_IMAGE'] <= 0).sum()
+                + (c['FWHM_IMAGE'] >= MAX_FWHM * np.median(c['FWHM_IMAGE'][c['FWHM_IMAGE'] > 0] if (c['FWHM_IMAGE'] > 0).any() else [1])).sum())
             tot['kept'] += int(keep_mask(c).sum())
     print(tot)
     if zps:
