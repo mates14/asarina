@@ -43,11 +43,17 @@ import numpy as np
 from pyrt.utils.time_utils import point_time
 
 SITE_DIR = {'D50': 'd50', 'SBT': 'sbt', 'FRAM-ORM': 'orm', 'FRAM-Auger': 'll'}
-REPORT_HOST = os.environ.get('TRIGREPORT_HOST', 'lascaux.asu.cas.cz')
+# lascaux's trigger pages are retired (2026-12-25): every page is on hog (trigweb), the D50 and SBT
+# observations are pushed there by their step hook (trigrt/kinhost/trig-push); set TRIGREPORT_HOST
+# to publish to such a host again
+REPORT_HOST = os.environ.get('TRIGREPORT_HOST', '')
 REPORT_ROOT = os.environ.get('TRIGREPORT_ROOT', '~/public_html/trigger')
 REPORT_URL = os.environ.get('TRIGREPORT_URL', 'https://lascaux.asu.cas.cz/m/trigger')
 SSH_KEY = os.environ.get('TRIGREPORT_SSH_KEY', '~/.ssh/l50')   # upload key (rrsync-restricted on lascaux)
-TELEGRAM_CONFIG = os.environ.get('TRIGREPORT_TELEGRAM_CONFIG', '~/gcn/config.json')
+TELEGRAM_CONFIG = os.environ.get('TRIGREPORT_TELEGRAM_CONFIG') or next(
+    (p for p in ('~/.config/asarina/telegram.json', '~/gcn/config.json') if os.path.exists(os.path.expanduser(p))),
+    '~/.config/asarina/telegram.json')
+WEB_URL = os.environ.get('TRIGWEB_URL', 'https://hog.asu.cas.cz/trigger')     # hog's trigger tree
 TELEGRAM_CHAT = os.environ.get('TRIGREPORT_TELEGRAM_CHAT', 'private_chat_id')   # key in config.json 'telegram'
 ERRATIC_ZVAR = 10.0     # an ERRATIC source inside the box this significant and
 ERRATIC_MARGIN = 2.0    # [mag] this far above the limit is 'likely'
@@ -1286,6 +1292,8 @@ def _on_report_host():
 
 
 def publish(obs, notify_args=()):
+    if not REPORT_HOST:
+        return None
     rep = os.path.join(obs, 'report')
     rec = json.load(open(os.path.join(rep, 'report.json')))
     name = rec['name']
@@ -1325,7 +1333,7 @@ def _key(c):
     return f"{c['ra']:.4f} {c['dec']:+.4f}"
 
 
-def message(rec, previous):
+def message(rec, previous, url=None):
     """The Telegram text, or None when nothing changed that a human must know at once:
     the best candidate is new, or a known one changed its class."""
     best = rec['best']
@@ -1356,7 +1364,7 @@ def message(rec, previous):
             + (f", {best['dist_arcmin']}' from the trigger" if best.get('dist_arcmin') is not None else '')
             + f". Step {rec['step']}, T0+{st['t_last']:.0f} s, deep limit {st['deep_limit']}. "
             + ''.join(f"Caution: {c}. " for c in rec.get('caution', []))
-            + f"{REPORT_URL}/{rec['name']}/")
+            + (url or f"{REPORT_URL}/{rec['name']}/"))
 
 
 def send_telegram(text, chat_key=TELEGRAM_CHAT):
@@ -1369,12 +1377,12 @@ def send_telegram(text, chat_key=TELEGRAM_CHAT):
         return json.load(r).get('ok', False)
 
 
-def notify(pagedir, dry_run=False, chat_key=TELEGRAM_CHAT):
+def notify(pagedir, dry_run=False, chat_key=TELEGRAM_CHAT, state=None, url=None):
     pagedir = os.path.expanduser(pagedir)
     rec = json.load(open(os.path.join(pagedir, 'report.json')))
-    stf = os.path.join(pagedir, 'notified.json')
+    stf = state or os.path.join(pagedir, 'notified.json')
     prev = json.load(open(stf)) if os.path.exists(stf) else {}
-    text = message(rec, prev)
+    text = message(rec, prev, url)
     if text is None:
         return None
     if dry_run:
@@ -1414,9 +1422,34 @@ def scan(root, dry_run=False, chat_key=TELEGRAM_CHAT):
         os.utime(stamp, (now, now))
 
 
+def scan_web(root, dry_run=False, chat_key=TELEGRAM_CHAT):
+    """On zeus, after trigweb's catalogue: notify for the real-time reports (rt/<trigger>/obs/<obs>/)
+    changed since the last scan; one state per trigger (its filters and telescopes' observations
+    alike), the link to hog's page.  Reruns (arch/) never notify."""
+    root = os.path.expanduser(root)
+    stamp = os.path.join(root, '.notify.stamp')
+    now = time.time()
+    if not os.path.exists(stamp):      # the first scan: from now on, not the whole past
+        if not dry_run:
+            open(stamp, 'w').close()
+        return
+    last = os.path.getmtime(stamp)
+    for rj in sorted(glob.glob(os.path.join(root, 'rt', '*', 'obs', '*', 'report.json'))):
+        if os.path.getmtime(rj) <= last:
+            continue
+        tdir = os.path.dirname(os.path.dirname(os.path.dirname(rj)))
+        try:
+            notify(os.path.dirname(rj), dry_run, chat_key, state=os.path.join(tdir, 'notified.json'),
+                   url=f"{WEB_URL}/rt/{os.path.basename(tdir)}/")
+        except Exception as e:
+            print(f"trigreport: {rj}: {e}", file=sys.stderr)
+    if not dry_run:
+        os.utime(stamp, (now, now))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('action', choices=('build', 'publish', 'notify', 'update', 'scan'))
+    ap.add_argument('action', choices=('build', 'publish', 'notify', 'update', 'scan', 'scan-web'))
     ap.add_argument('dir')
     ap.add_argument('--dry-run', action='store_true', help='notify: print the message instead of sending it')
     ap.add_argument('--chat', default=TELEGRAM_CHAT, help=f"key of the chat in {TELEGRAM_CONFIG} 'telegram' (default {TELEGRAM_CHAT})")
@@ -1430,6 +1463,8 @@ def main():
         notify(a.dir, a.dry_run, a.chat)
     elif a.action == 'scan':
         scan(a.dir, a.dry_run, a.chat)
+    elif a.action == 'scan-web':
+        scan_web(a.dir, a.dry_run, a.chat)
     else:
         if build(os.path.abspath(a.dir)):
             print(publish(os.path.abspath(a.dir), nargs))

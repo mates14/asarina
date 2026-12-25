@@ -340,6 +340,17 @@ def attach_evidence(evs):
             hit['evidence'] = e['pages']
 
 
+def notify():
+    """Telegram for the real-time results changed since the last catalogue (trigreport scan-web:
+    its rules, one state per trigger; arch/ never).  TRIGWEB_NOTIFY=0: not."""
+    if os.environ.get('TRIGWEB_NOTIFY', '1') == '0':
+        return
+    r = subprocess.run([sys.executable, '-m', 'asarina.pipeline.trigreport', 'scan-web', ROOT],
+                       cwd='/tmp', capture_output=True, text=True, timeout=300)
+    if r.returncode or r.stderr.strip():
+        log(f"notify: {(r.stderr or r.stdout).strip()[-300:]}")
+
+
 def catalog():
     trigs = []
     for kind in KINDS:
@@ -358,6 +369,7 @@ def catalog():
         shutil.copy(src, dst + '.tmp')
         os.chmod(dst + '.tmp', 0o644)
         os.replace(dst + '.tmp', dst)
+    notify()
     for kind in KINDS:     # rt/ and arch/ themselves: to the browser, filtered
         d = os.path.join(ROOT, kind)
         if os.path.isdir(d) and not os.path.exists(os.path.join(d, 'index.html')):
