@@ -18,6 +18,7 @@ Usage:
   trigev.py build <slug> <kind>    build one now (in this process)
   trigev.py all [--kind K] [--since YYYY] [--force] [-j N]   every event whose inputs changed
   trigev.py list [--since YYYY]    the events and their observations
+  trigev.py work                   the worker on what is queued (zeus's @reboot: a queue a reboot cut)
 """
 import argparse, fcntl, glob, json, os, re, shutil, subprocess, sys, time
 
@@ -354,6 +355,7 @@ def main(argv=None):
     a.add_argument('--since', default='')
     a.add_argument('--force', action='store_true')
     a.add_argument('-j', type=int, default=1)
+    sub.add_parser('work')
     l = sub.add_parser('list')
     l.add_argument('--since', default='')
     args = ap.parse_args(argv)
@@ -367,6 +369,8 @@ def main(argv=None):
             os.dup2(logf.fileno(), 1)
             os.dup2(logf.fileno(), 2)
         update(args.obs)
+    elif args.cmd == 'work':
+        worker()
     elif args.cmd == 'build':
         return build_locked(args.slug, args.kind, args.force)
     elif args.cmd == 'all':
