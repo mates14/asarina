@@ -1,0 +1,391 @@
+# The processing of the telescopes' frames: every machine, what runs there, what starts it, where its
+# output goes.  The one place this is written down: change it with the setup, then
+#   python3 -m asarina.pipeline.flowmap docs/flow.yaml -o <dir>     (the diagram and the table)
+# published to hog: https://hog.asu.cas.cz/trigger/flow/ (zeus:~/public_html/trigger/flow/).
+#
+# hosts: the swimlanes, in this order.  nodes: id, host, label, flow (colour), what, start (what makes
+# it run), code, out (where it writes), log, to: {node: how the data gets there}.
+# start kinds: frame (each new frame), step (each kinseries step), cron, service, manual, event.
+
+flows:
+  trigger:  {label: trigger follow-up (real time), colour: '#d1495b'}
+  archive:  {label: trigger reruns, final pages, colour: '#edae49'}
+  phot:     {label: photometric archive (phdb), colour: '#00798c'}
+  makak:    {label: Makak, colour: '#6a4c93'}
+  calib:    {label: calibration, colour: '#8d99ae'}
+  notify:   {label: notices, Telegram, GCN, colour: '#30638e'}
+
+hosts:
+  - id: ext
+    label: outside
+  - id: tel
+    label: telescope PCs
+    note: rts2; system files (/etc/rts2) are the user's; fram-pc and cta-n are never written by us
+  - id: d
+    label: d = lascaux50 (D50)
+    note: rts2 of D50, asarina with /etc/asarina/config (kinseries_dir ~/kinseries)
+  - id: l
+    label: lascaux (SBT)
+    note: rts2 of SBT, the GCN mail, Telegram and the AI (claude -p in ~/gcn)
+  - id: g
+    label: g (raw archive)
+    note: read only for us
+  - id: zeus
+    label: zeus
+    note: home /storage/home/mates shared with hog and bis (NFS); sites under ~/proc/<site>/
+  - id: hog
+    label: hog + bis
+    note: bis is hog's twin; hog runs the reprocess coordinator; no sudo for us
+  - id: web
+    label: web, people
+
+nodes:
+  # ---------------------------------------------------------------- outside
+  - id: gcn
+    host: ext
+    label: GCN notices
+    flow: notify
+    what: GRB, EP, SVOM, IceCube alerts
+    start: event
+    to:
+      rts2-sched: notices to each telescope's rts2 (grbd)
+      gcn-mail: e-mail circulars
+
+  # ---------------------------------------------------------------- telescopes
+  - id: rts2-sched
+    host: tel
+    label: rts2 at the telescopes
+    flow: trigger
+    what: a trigger target (id >= 50000) observed; each frame goes to /etc/rts2/img_process
+    start: event
+    to:
+      orm-grab: FRAM-ORM (cta-n) img_process
+      ll-grab: FRAM-LL (fram-pc) img_process
+      d-imgproc: D50 img_process
+      l-imgproc: SBT img_process
+
+  - id: orm-grab
+    host: tel
+    label: trig-grab, trig-upload (ORM)
+    flow: trigger
+    what: copies trigger frames to a spool, fpacks, rsyncs them to zeus, calls trig-frame
+    start: frame (first line of /etc/rts2/img_process on cta-n)
+    code: asarina/trigrt/telescope/
+    to:
+      orm-frame: rsync + ssh, key forced to trigrt/zeus/trig-gate ~/proc/orm
+
+  - id: ll-grab
+    host: tel
+    label: fram-ll-grab, fram-ll-upload (LL)
+    flow: trigger
+    what: NF4 frames of trigger targets to ~/spool/ll, end marker at the next OBSID; fpack, rsync to zeus
+    start: frame (first line of /etc/rts2/img_process on fram-pc)
+    code: zeus:~/fram-ll/fram-pc/ (canonical copies; the user installs them)
+    to:
+      ll-frame: rsync + ssh, key id_fram_zeus forced to ~/fram-ll/bin/fram-ll-gate
+
+  - id: makak-live
+    host: tel
+    label: Makak live (morpheus)
+    flow: makak
+    what: the Makak camera's real-time processing and pages
+    start: frame
+    to:
+      l-web: rrsync -wo ~/public_html/makak on lascaux
+
+  # ---------------------------------------------------------------- d (D50)
+  - id: d-imgproc
+    host: d
+    label: imgproc (D50)
+    flow: trigger
+    what: calibrates, solves, photometers each frame into ~/phdb-rt; kinetic series to kinseries
+    start: frame (img_process)
+    out: ~/phdb-rt, ~/kinseries/spool
+    to:
+      d-kin: spool
+
+  - id: d-kin
+    host: d
+    label: kinseries (D50)
+    flow: trigger
+    what: steps (bins, stacks), flare and afterglow search, report.json, page, GCN draft
+    start: frame (runner spawned per frame, exits when idle)
+    code: asarina.pipeline.kinseries, framestep, trigreport
+    out: ~/kinseries/obs/<obs>/
+    log: ~/kinseries/kinseries.log
+    to:
+      d-push: step hook ~/kinseries/step-hook
+      l-trigweb-old: trigreport publish, key ~/.ssh/l50 (rrsync -wo ~/public_html/)
+
+  - id: d-push
+    host: d
+    label: trig-push (D50)
+    flow: trigger
+    what: the observation and the catalogues its series name, then trig-publish
+    start: step
+    code: asarina/trigrt/kinhost/trig-push; ~/.config/asarina/trig-push.conf
+    log: ~/kinseries/trig-push.log
+    to:
+      publish: rsync + ssh, key id_trig_zeus forced to trig-push-gate ~/proc/d50
+
+  - id: d-rerun
+    host: d
+    label: D50 trigger rerun (2026-12)
+    flow: archive
+    what: the D50 archive of triggers reprocessed; copied to zeus 2026-12-22 (to be deleted here)
+    start: manual
+    out: ~/trigger-rerun/d50 (77 GB)
+    to:
+      zeus-arch: trig-push --arch (done)
+
+  # ---------------------------------------------------------------- lascaux (SBT)
+  - id: l-imgproc
+    host: l
+    label: imgproc (SBT)
+    flow: trigger
+    what: as on d, cameras C1, C2, C3
+    start: frame (img_process)
+    out: ~/phdb-rt, ~/kinseries/spool
+    to:
+      l-kin: spool
+
+  - id: l-kin
+    host: l
+    label: kinseries (SBT)
+    flow: trigger
+    what: as on d
+    start: frame
+    out: ~/kinseries/obs/<obs>/
+    log: ~/kinseries/kinseries.log
+    to:
+      l-push: step hook ~/kinseries/step-hook
+      l-trigweb-old: trigreport publish (local copy)
+
+  - id: l-push
+    host: l
+    label: trig-push (SBT)
+    flow: trigger
+    what: as on d
+    start: step
+    log: ~/kinseries/trig-push.log
+    to:
+      publish: rsync + ssh, key id_trig_zeus forced to trig-push-gate ~/proc/sbt
+
+  - id: l-trigweb-old
+    host: l
+    label: old trigger pages + Telegram scan
+    flow: notify
+    what: ~/public_html/trigger (pages to be removed); cron every minute notifies new results to Telegram
+    start: cron (trigreport scan, every minute)
+    log: ~/trigreport-scan.log
+    to:
+      telegram: Telegram bot (~/gcn/config.json)
+
+  - id: gcn-mail
+    host: l
+    label: GCN mail, evening summary, AI
+    flow: notify
+    what: collects GCN circulars, evening digest, spam filter, AI summaries with claude -p
+    start: service gcn-mail; cron gcn_evening (*/5 14-19), spam_filter (*/30)
+    code: ~/gcn
+    log: ~/gcn/gcn_evening.log
+    to:
+      telegram: summaries
+
+  - id: l-rerun
+    host: l
+    label: SBT trigger rerun (2026-12)
+    flow: archive
+    what: the SBT archive of triggers reprocessed; copied to zeus 2026-12-22 (to be deleted here)
+    start: manual
+    out: ~/trigger-rerun/sbt (58 GB)
+    to:
+      zeus-arch: pulled by zeus (pull-lascaux.sh, done)
+
+  - id: l-web
+    host: l
+    label: lascaux web
+    flow: makak
+    what: https://lascaux.asu.cas.cz/m/ (Makak pages; the old trigger pages)
+    start: service
+
+  # ---------------------------------------------------------------- g
+  - id: g-raw
+    host: g
+    label: raw archives ORM, LL
+    flow: phot
+    what: ORM /mnt/data0/cta-n/<Y>, LL /mnt/data3/auger/<Y>; the darks for the calibration
+    start: event
+    to:
+      calib: darks, flats (read)
+      zeus-arch: raw frames of triggers for the reruns (read, ~/proc/orm/images)
+      reprocess: raw frames (read)
+
+  # ---------------------------------------------------------------- zeus
+  - id: orm-frame
+    host: zeus
+    label: trig-frame, kinseries (ORM)
+    flow: trigger
+    what: imgproc of each pushed frame, then the kinseries steps
+    start: frame (trig-gate)
+    code: asarina/trigrt/zeus/trig-frame; sites/orm
+    out: ~/proc/orm/kin/obs/<obs>/
+    log: ~/proc/orm/log/
+    to:
+      orm-deep: step hook ~/proc/orm/kin/step-hook
+
+  - id: orm-deep
+    host: zeus
+    label: trig-deep (ORM)
+    flow: trigger
+    what: the deep search of the observation, the page in rt/orm-<target>/
+    start: step
+    code: asarina/trigrt/zeus/trig-deep.py
+    log: ~/proc/orm/deep.log
+    to:
+      trigweb: trigweb add, catalog
+      trigev: trigev update (same hook)
+
+  - id: ll-frame
+    host: zeus
+    label: fram-ll-frame, kinseries (LL)
+    flow: trigger
+    what: imgproc and kinseries of LL; to move to trigrt (~/proc/ll is ready)
+    start: frame (fram-ll-gate)
+    code: ~/fram-ll/bin/ (trigrt/legacy/fram-ll in the repo)
+    out: ~/fram-ll/kin/obs/<obs>/
+    to:
+      ll-deep: step hook ~/fram-ll/kin/step-hook
+
+  - id: ll-deep
+    host: zeus
+    label: fram-ll-deep (LL)
+    flow: trigger
+    what: deep search, the page in rt/ll-<target>/
+    start: step
+    log: ~/fram-ll/deep.log
+    to:
+      trigweb: trigweb add, catalog
+      trigev: trigev update (same hook)
+
+  - id: publish
+    host: zeus
+    label: trig-publish (D50, SBT)
+    flow: trigger
+    what: the pushed observation's report into trigweb (rt/ or arch/), its event queued for trigev
+    start: event (ssh from d, lascaux through trig-push-gate)
+    code: asarina/trigrt/zeus/trig-publish
+    out: ~/proc/d50/kin/obs, ~/proc/sbt/kin/obs (with the catalogues under their home paths)
+    log: ~/proc/<site>/trigweb.log, trigev.log
+    to:
+      trigweb: trigweb add
+      trigev: trigev update --background
+
+  - id: zeus-arch
+    host: zeus
+    label: trigger reruns (all sites)
+    flow: archive
+    what: the final reprocessing of the triggers, one root per site; D50 and SBT copied from d, lascaux
+    start: manual (trigrt/zeus/trigger-rerun.py --root ~/proc/<site>/arch)
+    out: ~/proc/{orm,d50,sbt}/arch/<site>/kin/obs, ~/fram-ll/arch/kin/obs
+    to:
+      trigweb: trigweb add --arch, register
+      trigev: trigev all --kind arch (by hand after a rerun)
+
+  - id: trigev
+    host: zeus
+    label: trigev (evidence per event)
+    flow: trigger
+    what: every telescope's observations of one trigger together, the evidence for each candidate; one worker, a queue, builds of 6 GB at most
+    start: event (update from the step hooks), manual (all)
+    code: asarina.pipeline.trigev, evidence
+    out: ~/public_html/trigger/ev/<T0>/{rt,arch}/
+    log: ~/proc/trigev/ (update.log, log/<event>.<kind>.log)
+    to:
+      trigweb: trigweb catalog (the evidence column)
+
+  - id: trigweb
+    host: zeus
+    label: trigweb (hog's trigger tree)
+    flow: trigger
+    what: rt/ and arch/ pages per telescope and trigger, the browser index.html, index.json
+    start: event (called by the others)
+    code: asarina.pipeline.trigweb
+    out: ~/public_html/trigger/
+    to:
+      hog-web: the same directory (NFS)
+
+  - id: makak-reproc
+    host: zeus
+    label: Makak archive reprocess
+    flow: makak
+    what: asarina-reprocess of the whole Makak archive
+    start: manual (~/asarina/makak/bin/makak-reprocess.sh start)
+    out: ~/proc/makak/reproc/phdb
+    log: ~/proc/makak/reproc/run.log
+
+  - id: calib
+    host: zeus
+    label: calibration rebuild
+    flow: calib
+    what: monthly darks, flats, RTS pixels for D50, SBT C1 C2 C3, ORM C0, LL NF4; zeus ~/calib is the one master set
+    start: manual (monthly, asarina-calib-rebuild)
+    code: asarina/calib/rebuild.py, cameras.ini
+    out: ~/calib
+    to:
+      d-imgproc: --pull mirror to d:~/calib (local cameras)
+      l-imgproc: --pull mirror to lascaux:~/calib
+      orm-frame: ~/calib/mi2596
+      ll-frame: ~/calib/mi6205
+
+  - id: phdb
+    host: zeus
+    label: ~/phdb (photometric archive)
+    flow: phot
+    what: the main photometric product, per frame catalogues of D50, SBT
+    start: event
+
+  # ---------------------------------------------------------------- hog + bis
+  - id: reprocess
+    host: hog
+    label: asarina-reprocess (coordinator)
+    flow: phot
+    what: the D50 and SBT archives reprocessed; ssh dispatch to hog:12 and bis:16; state in /storage2/reprocess
+    start: service asarina-reprocess (systemctl by the user)
+    code: asarina reprocess; reprocess.ini (photdb = defer since 2026-12-18)
+    out: ~/phdb; postgres (deferred, reupload later)
+    to:
+      phdb: catalogues
+
+  - id: makak-hips
+    host: hog
+    label: Makak HiPS
+    flow: makak
+    what: the Makak sky survey tiles
+    start: cron 8:00 daily
+    code: ~/asarina+makak/bin/makak-hips.sh
+    log: /storage2/reprocess/makak/hips.log
+
+  - id: hog-web
+    host: hog
+    label: hog.asu.cas.cz/trigger
+    flow: trigger
+    what: Apache alias of zeus:~/public_html/trigger, password protected
+    start: service
+    to:
+      people: browser
+
+  # ---------------------------------------------------------------- web, people
+  - id: telegram
+    host: web
+    label: Telegram
+    flow: notify
+    what: the bot's messages to the group
+    start: event
+
+  - id: people
+    host: web
+    label: us
+    flow: notify
+    what: the trigger browser, evidence pages, GCN drafts
+    start: event
