@@ -32,7 +32,7 @@ hosts:
     note: read only for us
   - id: zeus
     label: zeus
-    note: home /storage/home/mates shared with hog and bis (NFS); sites under ~/proc/<site>/
+    note: home /storage/home/mates shared with hog and bis (NFS); sites under ~/proc/<site>/; claude -p with a long-lived token (~/.config/asarina/claude-token, since 2026-12-25; the judge uses it)
   - id: hog
     label: hog + bis
     note: bis is hog's twin; hog runs the reprocess coordinator; no sudo for us
