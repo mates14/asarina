@@ -369,6 +369,9 @@ def sun_alt(jd):
 CATS = ('clear', 'good', 'cloudy')
 SENSOR_BIN = 1.0        # the cloud sensor's value bins for its calibration on Makak
 SENSOR_MIN_N = 30       # slots a (month, bin) needs, else the season's (3 months') bins
+SENSOR_LOW_PCT = 5      # below this percentile of the sensor in the month's watched steps a
+                        # closed step is cloudy: when it is ugly Makak is closed, so the ugly
+                        # end is hardly sampled (2024: closed median 1.8, watched 8.7)
 
 
 def cmd_sky(args):
@@ -433,22 +436,32 @@ def cmd_sky(args):
                 sel = cal & near & (sbin == b)
             if sel.sum() >= SENSOR_MIN_N:
                 table3[m, b] = np.bincount(slot[sel], minlength=3) / sel.sum()
-    # a bin without enough watched steps: the nearest calibrated bin of that month
+    # a bin without enough watched steps: below the month's calibrated range it is cloudy -
+    # when it is ugly Makak is simply closed, so the low (ugly) end is barely sampled and the
+    # nearest calibrated bin would be too optimistic; above the range (or in a hole) the
+    # nearest bin.  (The IR sensor also takes a large column of clear water vapour for a
+    # cloud; the calibration where Makak watched carries that.)
     def prob(m, b):
         if (m, b) in table3:
             return table3[m, b]
         bs = [k[1] for k in table3 if k[0] == m]
         if not bs:
             return None
+        if b < min(bs):
+            return np.array([0.0, 0.0, 1.0])
         return table3[m, min(bs, key=lambda x: abs(x - b))]
+    low = {m: (np.percentile(sens[cal & (month == m)], SENSOR_LOW_PCT)
+               if (cal & (month == m)).sum() > 50 else np.nan) for m in range(1, 13)}
     est = np.zeros((len(dark), 3))
     known = np.zeros(len(dark), bool)
     for k in np.flatnonzero(~seen & np.isfinite(sens)):
-        pr = prob(month[k], sbin[k])
+        pr = np.array([0.0, 0.0, 1.0]) if sens[k] < low[month[k]] else prob(month[k], sbin[k])
         if pr is not None:
             est[k] = pr
             known[k] = True
-    hdr = ["cloud sensor calibrated on Makak, P(clear/good/cloudy) by sensor value (all months):"]
+    hdr = [f"closed steps below the sensor's {SENSOR_LOW_PCT}th percentile of the watched ones are cloudy; "
+           "by month: " + ' '.join(f'{m}:{low[m]:.1f}' for m in range(1, 13)),
+           "cloud sensor calibrated on Makak, P(clear/good/cloudy) by sensor value (all months):"]
     for b in sorted({k[1] for k in table3}):
         sel = cal & (sbin == b)
         if sel.sum() >= SENSOR_MIN_N:
@@ -526,9 +539,11 @@ frames (one every ~13 s) is <b>clear</b> when the frames' zero point scatters by
 over 11 neighbours (~2.5 min), <b>good</b> when &le; {MAX_JITTER}, else <b>cloudy</b>
 (also failed fits, zero point &lt; {MIN_MAGZERO:g}, frames without an astrometric solution).</p>
 <p>Makak takes no frames with the dome closed. Those steps (hatched) get the sky from D50's cloud
-sensor, calibrated on Makak: in the steps Makak watched, the shares of clear, good and cloudy for
-each calendar month and sensor value. Mostly cloudy, but a few per cent were fine while Makak
-stood. <b>unknown</b>: no frames and no sensor; the shares leave it out.</p>
+sensor (infrared: it also takes a large column of clear water vapour for a cloud). When it is
+ugly Makak is simply closed, so the sensor's ugly end is hardly sampled: a closed step below the
+{SENSOR_LOW_PCT}th percentile of the sensor in that month's watched steps is cloudy. Above that the
+sensor is calibrated on Makak: in the steps Makak watched, the shares of clear, good and cloudy for
+each calendar month and sensor value - the time that may have been fine while Makak stood. <b>unknown</b>: no frames and no sensor; the shares leave it out.</p>
 <img src=sky.png style="max-width:100%">
 <pre>{H.escape(chr(10).join(lines))}</pre>
 """)
