@@ -302,6 +302,26 @@ SITE = dict(lat=49.9090806, lon=14.7819092, height=530)   # Ondrejov (the ECSV h
 SUN_ALT = -12.0         # Makak observes from nautical dusk (2026-10-27: 16:45 UT on)
 CLEAR_JITTER = 0.02     # mag; the excellent nights' median is 0.015-0.020
 FRAME_GAP = 60 / 86400  # a frame covers the time to the next one, at most this
+STATE = '~/proc/makak/reproc/state.sqlite'
+SKY_FAILED = ('nosolve', 'astqual', 'dophot', 'saturated')   # the camera ran, the sky did not let it
+
+
+def failed_frames(state):
+    """{night date: [jd]} of the reprocess's object frames that failed because of the sky
+    (no astrometric solution, mostly clouds): they have no catalogue, so no img row."""
+    import datetime as dt
+    import sqlite3
+    c = sqlite3.connect(f'file:{os.path.expanduser(state)}?mode=ro', uri=True)
+    out = {}
+    q = "SELECT night, name FROM frames WHERE status = 'failed' AND reason IN (%s)" % ','.join('?' * len(SKY_FAILED))
+    for night, name in c.execute(q, SKY_FAILED):
+        m = re.match(r'(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)', name)
+        if not m:
+            continue
+        t = dt.datetime(*map(int, m.groups()), tzinfo=dt.timezone.utc)
+        jd = t.timestamp() / 86400 + 2440587.5
+        out.setdefault(dt.date(int(night[:4]), int(night[4:6]), int(night[6:])), []).append(jd)
+    return out
 
 
 def dark_hours(dates):
@@ -336,6 +356,11 @@ def cmd_sky(args):
     by = {}
     for n, jd, jit, q in rows:
         by.setdefault(n, []).append((jd, jit, q))
+    if args.state:
+        for n, jds in failed_frames(args.state).items():
+            by.setdefault(n, []).extend((jd, None, Q_PHOT) for jd in jds)   # cloudy
+        for n in by:
+            by[n].sort()
     first, last = min(by), max(by)
     if args.since:
         first = max(first, dt.date.fromisoformat(args.since))
@@ -417,7 +442,8 @@ def _sky_page(rec, lines, outdir):
 <h1>The Ondřejov sky, as Makak saw it</h1>
 <p>Dark time = Sun below {SUN_ALT:g}°. Each Makak frame (every ~13 s) is
 <b>clear</b> when the zero point's scatter over 11 neighbouring frames is &le; {CLEAR_JITTER} mag,
-<b>good</b> when &le; {MAX_JITTER}, else <b>cloudy</b> (also failed fits, zero point &lt; {MIN_MAGZERO:g}).
+<b>good</b> when &le; {MAX_JITTER}, else <b>cloudy</b> (also failed fits, zero point &lt; {MIN_MAGZERO:g},
+and frames without an astrometric solution).
 <b>closed</b>: dark time without frames in a night with some (weather, mostly);
 <b>no data</b>: nights without a single frame (an outage, or weather all night).</p>
 <img src=sky.png style="max-width:100%">
@@ -468,6 +494,7 @@ def main(argv=None):
     k = sub.add_parser('sky')
     k.add_argument('--since', help='YYYY-MM-DD')
     k.add_argument('--out', help='write index.html and sky.png here')
+    k.add_argument('--state', default=STATE, help='the reprocess state (failed frames = cloudy); "" for none')
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s: %(message)s')
     {'frames': cmd_frames, 'quality': cmd_quality, 'sky': cmd_sky, 'load': cmd_load,
