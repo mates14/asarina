@@ -324,128 +324,179 @@ def failed_frames(state):
     return out
 
 
-def dark_hours(dates):
-    """Hours with the Sun below SUN_ALT in the night starting on each date (noon to noon)."""
+METEO = '~/meteo'       # D50's rts2-meteo-YYYYMMDD.log (the CLOUD sensor), see makak/README
+SLOT = 5 / 1440         # days: the statistics' time step
+CLOUD_CLEAR_PCT = 10    # the thick-cloud limit of a month: this percentile of the sensor
+                        # in that month's slots Makak saw clear
+
+
+def cloud_sensor(first, last, meteo=METEO):
+    """(jd array, value array) of the CLOUD sensor (sky minus ambient; clear ~10-13, thick
+    cloud low, seasonal) from first to last (dates)."""
+    import datetime as dt
+    d, jd, v = first - dt.timedelta(days=1), [], []
+    while d <= last + dt.timedelta(days=1):
+        f = os.path.join(os.path.expanduser(meteo), f'rts2-meteo-{d:%Y%m%d}.log')
+        if os.path.exists(f):
+            with open(f, errors='replace') as fh:
+                for line in fh:
+                    if not line.startswith('CLOUD '):
+                        continue
+                    t = line.split()
+                    try:
+                        k = t.index('true') if 'true' in t else t.index('false')
+                        x = float(t[k + 1])
+                        ts = dt.datetime.fromisoformat(f'{t[1]}T{t[2][:12]}').replace(tzinfo=dt.timezone.utc)
+                    except (ValueError, IndexError):
+                        continue
+                    jd.append(ts.timestamp() / 86400 + 2440587.5)
+                    v.append(x)
+        d += dt.timedelta(days=1)
+    jd, v = np.array(jd), np.array(v)
+    o = np.argsort(jd)
+    return jd[o], v[o]
+
+
+def sun_alt(jd):
     from astropy.coordinates import EarthLocation, AltAz, get_sun
     from astropy.time import Time
     import astropy.units as u
     loc = EarthLocation(lat=SITE['lat'] * u.deg, lon=SITE['lon'] * u.deg, height=SITE['height'] * u.m)
-    step = 5 / 1440
-    grid = np.arange(0, 1, step)
-    out = {}
-    for d in dates:
-        t = Time(f'{d.isoformat()}T12:00:00', scale='utc') + grid * u.day
-        alt = get_sun(t).transform_to(AltAz(obstime=t, location=loc)).alt.deg
-        out[d] = float((alt < SUN_ALT).sum() * step * 24)
-    return out
+    t = Time(jd, format='jd')
+    return get_sun(t).transform_to(AltAz(obstime=t, location=loc)).alt.deg
+
+
+CATS = ('clear', 'good', 'cloudy', 'closed', 'outage', 'unknown')
 
 
 def cmd_sky(args):
-    """Per night: dark hours, and hours watched with a clear (jitter <= CLEAR_JITTER), good
-    (<= MAX_JITTER) or cloudy sky (more, or a failed fit / MAGZERO < 17); dark time without
-    frames in a night that has some = closed (weather, mostly).  Nights without any frame
-    are unknown (an outage, or weather all night).  Summaries by month and year; with
-    --out a page with the plot."""
+    """The dark time (Sun below SUN_ALT) in SLOT steps.  A slot with Makak frames takes the
+    frames' majority: clear (zpjitter <= CLEAR_JITTER), good (<= MAX_JITTER) or cloudy (more,
+    a failed fit, MAGZERO < 17, or no astrometric solution).  A slot without frames (Makak
+    does not take any with the dome closed) is closed when the cloud sensor says thick
+    cloud (below that month's limit), else an outage of Makak; unknown without the sensor.
+    The sky statistics leave the outages and unknowns out."""
     import datetime as dt
     db = connect()
     cur = db.cursor()
-    cur.execute("SELECT night, jd, zpjitter, quality FROM img ORDER BY jd")
+    cur.execute("SELECT jd, zpjitter, quality FROM img ORDER BY jd")
     rows = cur.fetchall()
-    if not rows:
-        return
-    by = {}
-    for n, jd, jit, q in rows:
-        by.setdefault(n, []).append((jd, jit, q))
+    jd = np.array([r[0] for r in rows])
+    jit = np.array([np.nan if r[1] is None else r[1] for r in rows])
+    q = np.array([r[2] for r in rows])
+    cat = np.where((q != 0) | ~(jit <= MAX_JITTER), 2, np.where(jit <= CLEAR_JITTER, 0, 1))
     if args.state:
-        for n, jds in failed_frames(args.state).items():
-            by.setdefault(n, []).extend((jd, None, Q_PHOT) for jd in jds)   # cloudy
-        for n in by:
-            by[n].sort()
-    first, last = min(by), max(by)
-    if args.since:
-        first = max(first, dt.date.fromisoformat(args.since))
-    dates = [first + dt.timedelta(days=i) for i in range((last - first).days + 1)]
-    dark = dark_hours(dates)
-    rec = []
-    for d in dates:
-        r = by.get(d)
-        if not r:
-            rec.append((d, dark[d], 0, 0, 0, 0, 0))
-            continue
-        jd = np.array([x[0] for x in r])
-        jit = np.array([np.nan if x[1] is None else x[1] for x in r])
-        q = np.array([x[2] for x in r])
-        cov = np.minimum(np.diff(jd, append=jd[-1] + FRAME_GAP), FRAME_GAP) * 24
-        cloudy = (q != 0) | ~(jit <= MAX_JITTER)
-        clear = ~cloudy & (jit <= CLEAR_JITTER)
-        good = ~cloudy & ~clear
-        h = [float(cov[m].sum()) for m in (clear, good, cloudy)]
-        closed = max(0.0, dark[d] - sum(h))
-        rec.append((d, dark[d], 1, h[0], h[1], h[2], closed))
-    rec = np.array(rec, dtype=[('d', 'O'), ('dark', 'f8'), ('seen', 'i4'), ('clear', 'f8'),
-                               ('good', 'f8'), ('cloudy', 'f8'), ('closed', 'f8')])
+        f = failed_frames(args.state)
+        fj = np.array([x for v in f.values() for x in v])
+        jd, cat = np.concatenate([jd, fj]), np.concatenate([cat, np.full(len(fj), 2)])
+    first = dt.date.fromisoformat(args.since) if args.since else None
+    j0 = np.floor(jd.min() - 0.5) + 0.5 if first is None else \
+        (dt.datetime(first.year, first.month, first.day, 12, tzinfo=dt.timezone.utc).timestamp() / 86400 + 2440587.5)
+    j1 = np.floor(jd.max() - 0.5) + 1.5
+    grid = np.arange(j0, j1, SLOT)
+    dark = grid[sun_alt(grid + SLOT / 2) < SUN_ALT]
+    # Makak: the majority category of the frames in each slot
+    idx = np.searchsorted(dark, jd, side='right') - 1
+    ok = (idx >= 0) & (jd < dark[np.clip(idx, 0, None)] + SLOT)
+    counts = np.zeros((len(dark), 3))
+    np.add.at(counts, (idx[ok], cat[ok]), 1)
+    seen = counts.sum(1) > 0
+    slot = np.full(len(dark), -1)
+    slot[seen] = counts[seen].argmax(1)
+    # the cloud sensor, the slot median
+    to_date = lambda j: dt.datetime.fromtimestamp((j - 2440587.5) * 86400, dt.timezone.utc).date()
+    sj, sv = cloud_sensor(to_date(dark[0]), to_date(dark[-1]), args.meteo)
+    si = np.searchsorted(dark, sj, side='right') - 1
+    sok = (si >= 0) & (sj < dark[np.clip(si, 0, None)] + SLOT)
+    sens = np.full(len(dark), np.nan)
+    order = np.argsort(si[sok], kind='stable')
+    ii, vv = si[sok][order], sv[sok][order]
+    starts = np.unique(ii, return_index=True)
+    for n, (k, st) in enumerate(zip(*starts)):
+        en = starts[1][n + 1] if n + 1 < len(starts[1]) else len(ii)
+        sens[k] = np.median(vv[st:en])
+    night = np.array([to_date(j - 0.5) for j in dark])          # the night starts at noon UT
+    month = np.array([d.month for d in night])
+    limit = {}
+    for m in range(1, 13):
+        c = sens[(month == m) & (slot == 0) & np.isfinite(sens)]
+        limit[m] = np.percentile(c, CLOUD_CLEAR_PCT) if len(c) > 50 else np.nan
+    lim = np.array([limit[m] for m in month])
+    out = np.where(seen, slot, np.where(~np.isfinite(sens) | ~np.isfinite(lim), 5,
+                                        np.where(sens < lim, 3, 4)))
+    # how well the limit separates, where Makak saw the sky
+    diag = []
+    for c in (0, 1, 2):
+        m = seen & (slot == c) & np.isfinite(sens) & np.isfinite(lim)
+        diag.append(f"{CATS[c]} {(sens[m] < lim[m]).mean():.0%}")
+    hdr = (f"thick-cloud limit by month (sensor, {CLOUD_CLEAR_PCT}th pct of clear): "
+           + ' '.join(f'{m}:{limit[m]:.1f}' for m in range(1, 13))
+           + f"\nwatched slots below the limit: " + ', '.join(diag))
+    print(hdr)
+    rec = dict(night=night, cat=out)
 
     def table(key, label):
-        keys = sorted({key(d) for d in rec['d']})
-        lines = [f"{label:8s} {'nights':>6s} {'w/data':>6s} {'dark h':>7s} {'clear':>6s} {'good':>6s} "
-                 f"{'cloudy':>6s} {'closed':>6s}  {'clear+good of the watched nights':s}"]
+        keys = sorted(set(key(d) for d in night))
+        kk = np.array([key(d) for d in night])
+        lines = [f"{label:8s} {'dark h':>7s} " + ' '.join(f'{c:>7s}' for c in CATS)
+                 + "   of the known time: clear  good cloudy closed"]
         for k in keys:
-            m = np.array([key(d) == k for d in rec['d']])
-            s, w = rec[m], rec[m & (rec['seen'] == 1)]
-            dk = w['dark'].sum()
-            cg = (w['clear'].sum() + w['good'].sum()) / dk if dk else float('nan')
-            lines.append(f"{k:8s} {m.sum():6d} {len(w):6d} {s['dark'].sum():7.0f} {w['clear'].sum():6.0f} "
-                         f"{w['good'].sum():6.0f} {w['cloudy'].sum():6.0f} {w['closed'].sum():6.0f}  {cg:6.0%}")
+            m = kk == k
+            h = [(out[m] == i).sum() * SLOT * 24 for i in range(6)]
+            known = sum(h[:4])
+            fr = '  '.join(f'{x / known:5.0%}' if known else '    -' for x in h[:4])
+            lines.append(f"{k:8s} {m.sum() * SLOT * 24:7.0f} " + ' '.join(f'{x:7.0f}' for x in h) + f"   {fr}")
         return lines
 
-    out = table(lambda d: f'{d.year}', 'year') + [''] + \
-          table(lambda d: f'{d.month:02d}', 'month') + [''] + \
-          table(lambda d: f'{d.year}-{d.month:02d}', 'yyyy-mm')
-    print('\n'.join(out))
+    lines = [hdr, ''] + table(lambda d: f'{d.year}', 'year') + [''] + \
+        table(lambda d: f'{d.month:02d}', 'month') + [''] + \
+        table(lambda d: f'{d.year}-{d.month:02d}', 'yyyy-mm')
+    print('\n'.join(lines[2:]))
     if args.out:
-        _sky_page(rec, out, args.out)
+        _sky_page(night, out, lines, args.out)
 
 
-def _sky_page(rec, lines, outdir):
+def _sky_page(night, out, lines, outdir):
     import html as H
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     os.makedirs(outdir, exist_ok=True)
-    months = sorted({(d.year, d.month) for d in rec['d']})
+    ym = np.array([d.year * 12 + d.month - 1 for d in night])
+    months = np.arange(ym.min(), ym.max() + 1)
+    colors = ['#2a7fb8', '#8cc5e3', '#b0b0b0', '#555555', '#f0f0f0', '#f6e7c8']
+    h = np.array([[((ym == m) & (out == i)).sum() * SLOT * 24 for m in months] for i in range(6)])
+    fig, axs = plt.subplots(2, 1, figsize=(max(9, len(months) * 0.2), 7), sharex=True)
     x = np.arange(len(months))
-    parts = [('clear', '#2a7fb8'), ('good', '#8cc5e3'), ('cloudy', '#b0b0b0'), ('closed', '#555555')]
-    sums = {p: [] for p, _ in parts}
-    nodata = []
-    for y, mo in months:
-        m = np.array([(d.year, d.month) == (y, mo) for d in rec['d']])
-        w = rec[m & (rec['seen'] == 1)]
-        for p, _ in parts:
-            sums[p].append(w[p].sum())
-        nodata.append(rec[m & (rec['seen'] == 0)]['dark'].sum())
-    fig, ax = plt.subplots(figsize=(max(8, len(months) * 0.22), 4.2))
-    bottom = np.zeros(len(months))
-    for p, c in parts + [('no data', '#e8e8e8')]:
-        v = np.array(nodata if p == 'no data' else sums[p])
-        ax.bar(x, v, bottom=bottom, color=c, label=p, width=0.85)
-        bottom += v
-    ax.set_xticks(x[::3], [f'{y}-{m:02d}' for y, m in months][::3], rotation=90, fontsize=7)
-    ax.set_ylabel('hours (Sun < %g\u00b0)' % SUN_ALT)
-    ax.legend(ncol=5, fontsize=8, frameon=False, loc='upper left')
-    ax.spines[['top', 'right']].set_visible(False)
+    for ax, frac in zip(axs, (False, True)):
+        bottom = np.zeros(len(months))
+        known = h[:4].sum(0)
+        for i in (range(6) if not frac else range(4)):
+            v = h[i] if not frac else np.where(known > 0, h[i] / np.maximum(known, 1), 0)
+            ax.bar(x, v, bottom=bottom, color=colors[i], label=CATS[i], width=0.85,
+                   edgecolor='#cccccc' if i == 4 else 'none', linewidth=0.3)
+            bottom += v
+        ax.spines[['top', 'right']].set_visible(False)
+    axs[0].set_ylabel('hours, Sun < %g\u00b0' % SUN_ALT)
+    axs[1].set_ylabel('share of the known time')
+    axs[0].legend(ncol=6, fontsize=8, frameon=False, loc='upper left', bbox_to_anchor=(0, 1.12))
+    labels = [f'{m // 12}-{m % 12 + 1:02d}' for m in months]
+    axs[1].set_xticks(x[::3], labels[::3], rotation=90, fontsize=7)
     fig.tight_layout()
     fig.savefig(os.path.join(outdir, 'sky.png'), dpi=110)
     plt.close(fig)
     with open(os.path.join(outdir, 'index.html'), 'w') as f:
-        f.write(f"""<!doctype html><meta charset=utf-8><title>Ondrejov sky by Makak</title>
-<style>body{{font-family:sans-serif;max-width:1100px;margin:1em auto}} pre{{font-size:12px}}</style>
+        f.write(f"""<!doctype html><meta charset=utf-8><title>The Ondřejov sky, by Makak</title>
+<style>body{{font-family:sans-serif;max-width:1150px;margin:1em auto;padding:0 1em}} pre{{font-size:12px}}</style>
 <h1>The Ondřejov sky, as Makak saw it</h1>
-<p>Dark time = Sun below {SUN_ALT:g}°. Each Makak frame (every ~13 s) is
-<b>clear</b> when the zero point's scatter over 11 neighbouring frames is &le; {CLEAR_JITTER} mag,
-<b>good</b> when &le; {MAX_JITTER}, else <b>cloudy</b> (also failed fits, zero point &lt; {MIN_MAGZERO:g},
-and frames without an astrometric solution).
-<b>closed</b>: dark time without frames in a night with some (weather, mostly);
-<b>no data</b>: nights without a single frame (an outage, or weather all night).</p>
+<p>The dark time (Sun below {SUN_ALT:g}°) in {SLOT * 1440:g}-minute steps. A step with Makak
+frames (one every ~13 s) is <b>clear</b> when the frames' zero point scatters by &le; {CLEAR_JITTER} mag
+over 11 neighbours (~2.5 min), <b>good</b> when &le; {MAX_JITTER}, else <b>cloudy</b>
+(also failed fits, zero point &lt; {MIN_MAGZERO:g}, frames without an astrometric solution).
+Makak takes no frames with the dome closed: a step without frames is <b>closed</b> when D50's
+cloud sensor saw thick cloud (below the month's limit: the {CLOUD_CLEAR_PCT}th percentile of the
+sensor in the month's clear steps), else an <b>outage</b> of Makak; <b>unknown</b> without the sensor.
+The shares (bottom) are of the known time: outages and unknowns left out.</p>
 <img src=sky.png style="max-width:100%">
 <pre>{H.escape(chr(10).join(lines))}</pre>
 """)
@@ -494,6 +545,7 @@ def main(argv=None):
     k = sub.add_parser('sky')
     k.add_argument('--since', help='YYYY-MM-DD')
     k.add_argument('--out', help='write index.html and sky.png here')
+    k.add_argument('--meteo', default=METEO, help="D50's meteo logs (the cloud sensor)")
     k.add_argument('--state', default=STATE, help='the reprocess state (failed frames = cloudy); "" for none')
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s: %(message)s')
