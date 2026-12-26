@@ -383,15 +383,24 @@ def cmd_sky(args):
     sensor value - and are counted with those shares (mostly cloudy, a few per cent fine
     while Makak stood).  Unknown: no frames and no sensor."""
     import datetime as dt
+    global CATS
     db = connect()
     cur = db.cursor()
-    cur.execute("SELECT jd, zpjitter, quality FROM img ORDER BY jd")
-    rows = cur.fetchall()
-    jd = np.array([r[0] for r in rows])
-    jit = np.array([np.nan if r[1] is None else r[1] for r in rows])
-    q = np.array([r[2] for r in rows])
-    cat = np.where((q != 0) | ~(jit <= MAX_JITTER), 2, np.where(jit <= CLEAR_JITTER, 0, 1))
-    if args.state:
+    if args.source != 'makak':
+        # a telescope's raw archive (skyframes): solved = something seen, the null version
+        CATS = ('seen', '-', 'unsolved')
+        cur.execute("SELECT jd, solved FROM frames WHERE telescope = %s ORDER BY jd", (args.source,))
+        rows = cur.fetchall()
+        jd = np.array([r[0] for r in rows])
+        cat = np.where(np.array([r[1] for r in rows]), 0, 2)
+    else:
+        cur.execute("SELECT jd, zpjitter, quality FROM img ORDER BY jd")
+        rows = cur.fetchall()
+        jd = np.array([r[0] for r in rows])
+        jit = np.array([np.nan if r[1] is None else r[1] for r in rows])
+        q = np.array([r[2] for r in rows])
+        cat = np.where((q != 0) | ~(jit <= MAX_JITTER), 2, np.where(jit <= CLEAR_JITTER, 0, 1))
+    if args.state and args.source == 'makak':
         f = failed_frames(args.state)
         fj = np.array([x for v in f.values() for x in v])
         jd, cat = np.concatenate([jd, fj]), np.concatenate([cat, np.full(len(fj), 2)])
@@ -601,7 +610,8 @@ def _sky_page(night, seen, slot, est, known, lines, outdir):
     with open(os.path.join(outdir, 'index.html'), 'w') as f:
         f.write(f"""<!doctype html><meta charset=utf-8><title>The Ondřejov sky, by Makak</title>
 <style>body{{font-family:sans-serif;max-width:1200px;margin:1em auto;padding:0 1em}} pre{{font-size:12px}}</style>
-<h1>The Ondřejov sky, as Makak saw it</h1>
+<h1>The Ondřejov sky, as {"Makak" if CATS[0] == 'clear' else "D50"} saw it</h1>
+{"" if CATS[0] == 'clear' else "<p><b>D50, the null version:</b> a step is <b>seen</b> when at least one of D50's frames in it was solved by astrometry.net, <b>unsolved</b> when D50 took frames but none was solved (the archive's bad directories). The Makak definitions below (clear/good/cloudy by the zero point's jitter) do not apply; the cloud sensor's part does, calibrated on D50.</p>"}
 <p>The dark time (Sun below {SUN_ALT:g}°) in {SLOT * 1440:g}-minute steps. A step with Makak
 frames (one every ~13 s) is <b>clear</b> when the frames' zero point scatters by &le; {CLEAR_JITTER} mag
 over 11 neighbours (~2.5 min), <b>good</b> when &le; {MAX_JITTER}, else <b>cloudy</b>
@@ -665,6 +675,7 @@ def main(argv=None):
     k = sub.add_parser('sky')
     k.add_argument('--since', help='YYYY-MM-DD')
     k.add_argument('--out', help='write index.html and sky.png here')
+    k.add_argument('--source', default='makak', help="makak, or a telescope in table frames (skyframes), e.g. D50")
     k.add_argument('--meteo', default=METEO, help="D50's meteo logs (the cloud sensor)")
     k.add_argument('--state', default=STATE, help='the reprocess state (failed frames = cloudy); "" for none')
     args = ap.parse_args(argv)
