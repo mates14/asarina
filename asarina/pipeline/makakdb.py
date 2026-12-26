@@ -580,11 +580,13 @@ def _sky_page(night, seen, slot, est, known, lines, outdir):
     ym = np.array([d.year * 12 + d.month - 1 for d in night])
     months = np.arange(ym.min(), ym.max() + 1)
     hs = SLOT * 24
-    parts = []          # (label, colour, hatch, hours per month)
+    parts = []          # (label, colour, hatch, hours per month), bottom up: each category
+    src = 'Makak' if CATS[0] == 'clear' else 'D50'      # measured, then its estimate from the sensor
     for i, (c, col) in enumerate(zip(CATS, ('#2a7fb8', '#8cc5e3', '#9a9a9a'))):
-        parts.append((f'{c} (Makak)', col, None,
+        if c == '-':
+            continue
+        parts.append((f'{c} ({src})', col, None,
                       np.array([((ym == m) & seen & (slot == i)).sum() * hs for m in months])))
-    for i, (c, col) in enumerate(zip(CATS, ('#2a7fb8', '#8cc5e3', '#9a9a9a'))):
         parts.append((f'{c} (sensor, closed)', col, '////',
                       np.array([est[(ym == m) & known, i].sum() * hs for m in months])))
     unk = np.array([((ym == m) & ~seen & ~known).sum() * hs for m in months])
@@ -601,7 +603,7 @@ def _sky_page(night, seen, slot, est, known, lines, outdir):
         ax.spines[['top', 'right']].set_visible(False)
     axs[0].set_ylabel('hours, Sun < %g\u00b0' % SUN_ALT)
     axs[1].set_ylabel('share of the dark time (unknown left out)')
-    axs[0].legend(ncol=4, fontsize=8, frameon=False, loc='upper left', bbox_to_anchor=(0, 1.2))
+    axs[0].legend(ncol=7, fontsize=8, frameon=False, loc='upper left', bbox_to_anchor=(0, 1.14))
     labels = [f'{m // 12}-{m % 12 + 1:02d}' for m in months]
     axs[1].set_xticks(x[::3], labels[::3], rotation=90, fontsize=7)
     fig.tight_layout()
