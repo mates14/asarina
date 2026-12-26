@@ -17,6 +17,7 @@ which needs the other nights:
                                           then img.quality (cloudy, bad fit, bad astrometry)
   makakdb.py load ROOT [--nights A-B]     obs rows of the good frames, nights not yet loaded
   makakdb.py stats ROOT --nights A-B      what the cuts would drop, writes nothing
+  makakdb.py sky [--out DIR]              hours of dark time by sky quality (Ondrejov's sky)
 
 A night is the unit: load replaces a night's obs as a whole.
 """
@@ -295,6 +296,135 @@ def cmd_load(args):
         logger.info(f'{night}: {nfr}/{len(frames)} frames, {nout}/{nin} measurements')
 
 
+# --- sky: how much of the dark time had which sky -------------------------------------
+
+SITE = dict(lat=49.9090806, lon=14.7819092, height=530)   # Ondrejov (the ECSV headers)
+SUN_ALT = -12.0         # Makak observes from nautical dusk (2026-10-27: 16:45 UT on)
+CLEAR_JITTER = 0.02     # mag; the excellent nights' median is 0.015-0.020
+FRAME_GAP = 60 / 86400  # a frame covers the time to the next one, at most this
+
+
+def dark_hours(dates):
+    """Hours with the Sun below SUN_ALT in the night starting on each date (noon to noon)."""
+    from astropy.coordinates import EarthLocation, AltAz, get_sun
+    from astropy.time import Time
+    import astropy.units as u
+    loc = EarthLocation(lat=SITE['lat'] * u.deg, lon=SITE['lon'] * u.deg, height=SITE['height'] * u.m)
+    step = 5 / 1440
+    grid = np.arange(0, 1, step)
+    out = {}
+    for d in dates:
+        t = Time(f'{d.isoformat()}T12:00:00', scale='utc') + grid * u.day
+        alt = get_sun(t).transform_to(AltAz(obstime=t, location=loc)).alt.deg
+        out[d] = float((alt < SUN_ALT).sum() * step * 24)
+    return out
+
+
+def cmd_sky(args):
+    """Per night: dark hours, and hours watched with a clear (jitter <= CLEAR_JITTER), good
+    (<= MAX_JITTER) or cloudy sky (more, or a failed fit / MAGZERO < 17); dark time without
+    frames in a night that has some = closed (weather, mostly).  Nights without any frame
+    are unknown (an outage, or weather all night).  Summaries by month and year; with
+    --out a page with the plot."""
+    import datetime as dt
+    db = connect()
+    cur = db.cursor()
+    cur.execute("SELECT night, jd, zpjitter, quality FROM img ORDER BY jd")
+    rows = cur.fetchall()
+    if not rows:
+        return
+    by = {}
+    for n, jd, jit, q in rows:
+        by.setdefault(n, []).append((jd, jit, q))
+    first, last = min(by), max(by)
+    if args.since:
+        first = max(first, dt.date.fromisoformat(args.since))
+    dates = [first + dt.timedelta(days=i) for i in range((last - first).days + 1)]
+    dark = dark_hours(dates)
+    rec = []
+    for d in dates:
+        r = by.get(d)
+        if not r:
+            rec.append((d, dark[d], 0, 0, 0, 0, 0))
+            continue
+        jd = np.array([x[0] for x in r])
+        jit = np.array([np.nan if x[1] is None else x[1] for x in r])
+        q = np.array([x[2] for x in r])
+        cov = np.minimum(np.diff(jd, append=jd[-1] + FRAME_GAP), FRAME_GAP) * 24
+        cloudy = (q != 0) | ~(jit <= MAX_JITTER)
+        clear = ~cloudy & (jit <= CLEAR_JITTER)
+        good = ~cloudy & ~clear
+        h = [float(cov[m].sum()) for m in (clear, good, cloudy)]
+        closed = max(0.0, dark[d] - sum(h))
+        rec.append((d, dark[d], 1, h[0], h[1], h[2], closed))
+    rec = np.array(rec, dtype=[('d', 'O'), ('dark', 'f8'), ('seen', 'i4'), ('clear', 'f8'),
+                               ('good', 'f8'), ('cloudy', 'f8'), ('closed', 'f8')])
+
+    def table(key, label):
+        keys = sorted({key(d) for d in rec['d']})
+        lines = [f"{label:8s} {'nights':>6s} {'w/data':>6s} {'dark h':>7s} {'clear':>6s} {'good':>6s} "
+                 f"{'cloudy':>6s} {'closed':>6s}  {'clear+good of the watched nights':s}"]
+        for k in keys:
+            m = np.array([key(d) == k for d in rec['d']])
+            s, w = rec[m], rec[m & (rec['seen'] == 1)]
+            dk = w['dark'].sum()
+            cg = (w['clear'].sum() + w['good'].sum()) / dk if dk else float('nan')
+            lines.append(f"{k:8s} {m.sum():6d} {len(w):6d} {s['dark'].sum():7.0f} {w['clear'].sum():6.0f} "
+                         f"{w['good'].sum():6.0f} {w['cloudy'].sum():6.0f} {w['closed'].sum():6.0f}  {cg:6.0%}")
+        return lines
+
+    out = table(lambda d: f'{d.year}', 'year') + [''] + \
+          table(lambda d: f'{d.month:02d}', 'month') + [''] + \
+          table(lambda d: f'{d.year}-{d.month:02d}', 'yyyy-mm')
+    print('\n'.join(out))
+    if args.out:
+        _sky_page(rec, out, args.out)
+
+
+def _sky_page(rec, lines, outdir):
+    import html as H
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    os.makedirs(outdir, exist_ok=True)
+    months = sorted({(d.year, d.month) for d in rec['d']})
+    x = np.arange(len(months))
+    parts = [('clear', '#2a7fb8'), ('good', '#8cc5e3'), ('cloudy', '#b0b0b0'), ('closed', '#555555')]
+    sums = {p: [] for p, _ in parts}
+    nodata = []
+    for y, mo in months:
+        m = np.array([(d.year, d.month) == (y, mo) for d in rec['d']])
+        w = rec[m & (rec['seen'] == 1)]
+        for p, _ in parts:
+            sums[p].append(w[p].sum())
+        nodata.append(rec[m & (rec['seen'] == 0)]['dark'].sum())
+    fig, ax = plt.subplots(figsize=(max(8, len(months) * 0.22), 4.2))
+    bottom = np.zeros(len(months))
+    for p, c in parts + [('no data', '#e8e8e8')]:
+        v = np.array(nodata if p == 'no data' else sums[p])
+        ax.bar(x, v, bottom=bottom, color=c, label=p, width=0.85)
+        bottom += v
+    ax.set_xticks(x[::3], [f'{y}-{m:02d}' for y, m in months][::3], rotation=90, fontsize=7)
+    ax.set_ylabel('hours (Sun < %g\u00b0)' % SUN_ALT)
+    ax.legend(ncol=5, fontsize=8, frameon=False, loc='upper left')
+    ax.spines[['top', 'right']].set_visible(False)
+    fig.tight_layout()
+    fig.savefig(os.path.join(outdir, 'sky.png'), dpi=110)
+    plt.close(fig)
+    with open(os.path.join(outdir, 'index.html'), 'w') as f:
+        f.write(f"""<!doctype html><meta charset=utf-8><title>Ondrejov sky by Makak</title>
+<style>body{{font-family:sans-serif;max-width:1100px;margin:1em auto}} pre{{font-size:12px}}</style>
+<h1>The Ondřejov sky, as Makak saw it</h1>
+<p>Dark time = Sun below {SUN_ALT:g}°. Each Makak frame (every ~13 s) is
+<b>clear</b> when the zero point's scatter over 11 neighbouring frames is &le; {CLEAR_JITTER} mag,
+<b>good</b> when &le; {MAX_JITTER}, else <b>cloudy</b> (also failed fits, zero point &lt; {MIN_MAGZERO:g}).
+<b>closed</b>: dark time without frames in a night with some (weather, mostly);
+<b>no data</b>: nights without a single frame (an outage, or weather all night).</p>
+<img src=sky.png style="max-width:100%">
+<pre>{H.escape(chr(10).join(lines))}</pre>
+""")
+
+
 # --- stats (writes nothing) ---------------------------------------------------------
 
 def cmd_stats(args):
@@ -335,9 +465,13 @@ def main(argv=None):
         s.add_argument('--nights', help='YYYYMMDD or YYYYMMDD-YYYYMMDD')
         s.add_argument('--again', action='store_true', help='redo nights already done')
     sub.add_parser('quality')
+    k = sub.add_parser('sky')
+    k.add_argument('--since', help='YYYY-MM-DD')
+    k.add_argument('--out', help='write index.html and sky.png here')
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s: %(message)s')
-    {'frames': cmd_frames, 'quality': cmd_quality, 'load': cmd_load, 'stats': cmd_stats}[args.cmd](args)
+    {'frames': cmd_frames, 'quality': cmd_quality, 'sky': cmd_sky, 'load': cmd_load,
+     'stats': cmd_stats}[args.cmd](args)
 
 
 if __name__ == '__main__':
