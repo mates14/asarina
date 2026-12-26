@@ -488,10 +488,78 @@ def cmd_sky(args):
 
     lines = hdr + [''] + table(lambda d: f'{d.year}', 'year') + [''] + \
         table(lambda d: f'{d.month:02d}', 'month') + [''] + \
+        persistence(night, seen, slot, est, known) + [''] + \
         table(lambda d: f'{d.year}-{d.month:02d}', 'yyyy-mm')
     print('\n'.join(lines[len(hdr):]))
     if args.out:
         _sky_page(night, seen, slot, est, known, lines, args.out)
+
+
+GOOD_NIGHT = (0.25, 0.5, 0.75)   # a good night: this share of its dark time usable (clear+good)
+MAX_UNKNOWN = 0.2               # a night with more unknown time breaks the series
+SEASONS = (('DJF', (12, 1, 2)), ('MAM', (3, 4, 5)), ('JJA', (6, 7, 8)), ('SON', (9, 10, 11)), ('all', tuple(range(1, 13))))
+
+
+def persistence(night, seen, slot, est, known):
+    """For long-term scheduling: is a good night followed by a good one?  Per night the
+    usable share of the dark time (Makak's clear+good, plus the sensor's estimate for the
+    closed time); for several limits of a good night, by season: P(good tonight), P(good
+    tomorrow | good tonight), P(good tomorrow | bad tonight), and the lengths of the good and
+    bad series (consecutive nights; an unknown night ends a series)."""
+    import datetime as dt
+    use = (seen & (slot <= 1)).astype(float) + np.where(known & ~seen, est[:, 0] + est[:, 1], 0)
+    unk = ~seen & ~known
+    days = sorted(set(night))
+    d0 = days[0]
+    n = (days[-1] - d0).days + 1
+    frac = np.full(n, np.nan)
+    ni = np.array([(d - d0).days for d in night])
+    tot = np.bincount(ni, minlength=n)
+    u = np.bincount(ni, weights=use, minlength=n)
+    un = np.bincount(ni, weights=unk.astype(float), minlength=n)
+    ok = (tot > 0) & (un <= MAX_UNKNOWN * np.maximum(tot, 1))
+    frac[ok] = u[ok] / np.maximum(tot[ok] - un[ok], 1)
+    mon = np.array([(d0 + dt.timedelta(days=int(i))).month for i in range(n)])
+    out = ["night to night (for scheduling): a night is good when at least the limit of its dark time",
+           "is usable (clear+good; the closed time by the sensor); nights with > %d%% unknown break the series" % (MAX_UNKNOWN * 100),
+           f"{'limit':>5s} {'season':6s} {'nights':>6s} {'P(good)':>7s} {'P(g|g)':>6s} {'P(g|b)':>6s} "
+           f"{'good series: mean':>17s} {'1':>4s} {'2':>4s} {'3':>4s} {'4-6':>4s} {'7+':>4s} | "
+           f"{'bad series: mean':>16s} {'1':>4s} {'2':>4s} {'3':>4s} {'4-6':>4s} {'7+':>4s}"]
+    for lim in GOOD_NIGHT:
+        g = np.where(np.isfinite(frac), (frac >= lim).astype(float), np.nan)
+        for sname, ms in SEASONS:
+            ins = np.isin(mon, ms)
+            sel = ins & np.isfinite(g)
+            if sel.sum() < 20:
+                continue
+            a, b = g[:-1], g[1:]
+            pair = ins[:-1] & np.isfinite(a) & np.isfinite(b)
+            pgg = (b[pair & (a == 1)] == 1).mean() if (pair & (a == 1)).any() else np.nan
+            pgb = (b[pair & (a == 0)] == 1).mean() if (pair & (a == 0)).any() else np.nan
+            runs = {1: [], 0: []}
+            cur, length, start_ok = None, 0, False
+            for i in range(n + 1):
+                v = g[i] if i < n else np.nan
+                if np.isfinite(v) and v == cur:
+                    length += 1
+                    continue
+                if cur is not None and start_ok:
+                    runs[int(cur)].append(length)
+                if np.isfinite(v):
+                    cur, length, start_ok = v, 1, bool(ins[i])
+                else:
+                    cur, length, start_ok = None, 0, False
+
+            def hist(r):
+                r = np.array(r)
+                if not len(r):
+                    return f"{'-':>17s}" + ' ' * 25
+                h = [(r == 1).mean(), (r == 2).mean(), (r == 3).mean(), ((r >= 4) & (r <= 6)).mean(), (r >= 7).mean()]
+                return f"{r.mean():17.1f} " + ' '.join(f'{x:4.0%}' for x in h)
+            out.append(f"{lim:5.0%} {sname:6s} {sel.sum():6d} {np.nanmean(g[sel]):7.0%} {pgg:6.0%} {pgb:6.0%} "
+                       + hist(runs[1]) + ' | ' + hist(runs[0]).replace(f"{'-':>17s}", f"{'-':>16s}"))
+        out.append('')
+    return out
 
 
 def _sky_page(night, seen, slot, est, known, lines, outdir):
@@ -543,7 +611,12 @@ sensor (infrared: it also takes a large column of clear water vapour for a cloud
 ugly Makak is simply closed, so the sensor's ugly end is hardly sampled: a closed step below the
 {SENSOR_LOW_PCT}th percentile of the sensor in that month's watched steps is cloudy. Above that the
 sensor is calibrated on Makak: in the steps Makak watched, the shares of clear, good and cloudy for
-each calendar month and sensor value - the time that may have been fine while Makak stood. <b>unknown</b>: no frames and no sensor; the shares leave it out.</p>
+each calendar month and sensor value - the time that may have been fine while Makak stood. <b>unknown</b>: no frames and no sensor; the shares leave it out.
+A sensor value of 1-2 with Makak observing is the sensor dewed by a humid surface layer, with the
+limits moved by hand to get something observed: high humidity, a borderline sky.</p>
+<p>Below the tables by year and month: night to night, for long-term scheduling - the chance
+that a good night is followed by a good one (P(g|g)), that a bad one is followed by a good one
+(P(g|b)), and the lengths of the good and bad series, for several limits of a good night.</p>
 <img src=sky.png style="max-width:100%">
 <pre>{H.escape(chr(10).join(lines))}</pre>
 """)
