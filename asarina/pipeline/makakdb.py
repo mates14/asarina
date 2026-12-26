@@ -603,7 +603,7 @@ def _sky_page(night, seen, slot, est, known, lines, outdir):
         ax.spines[['top', 'right']].set_visible(False)
     axs[0].set_ylabel('hours, Sun < %g\u00b0' % SUN_ALT)
     axs[1].set_ylabel('share of the dark time (unknown left out)')
-    axs[0].legend(ncol=7, fontsize=8, frameon=False, loc='upper left', bbox_to_anchor=(0, 1.14))
+    axs[0].legend(ncol=4, fontsize=8, frameon=False, loc='lower left', bbox_to_anchor=(0, 1.0))
     labels = [f'{m // 12}-{m % 12 + 1:02d}' for m in months]
     axs[1].set_xticks(x[::3], labels[::3], rotation=90, fontsize=7)
     fig.tight_layout()
