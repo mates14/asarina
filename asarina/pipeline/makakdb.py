@@ -498,6 +498,7 @@ def cmd_sky(args):
     lines = hdr + [''] + table(lambda d: f'{d.year}', 'year') + [''] + \
         table(lambda d: f'{d.month:02d}', 'month') + [''] + \
         persistence(night, seen, slot, est, known) + [''] + \
+        losses(night, dark, seen, slot, est, known) + [''] + \
         table(lambda d: f'{d.year}-{d.month:02d}', 'yyyy-mm')
     print('\n'.join(lines[len(hdr):]))
     if args.out:
@@ -507,6 +508,42 @@ def cmd_sky(args):
 GOOD_NIGHT = (0.25, 0.5, 0.75)   # a good night: this share of its dark time usable (clear+good)
 MAX_UNKNOWN = 0.2               # a night with more unknown time breaks the series
 SEASONS = (('DJF', (12, 1, 2)), ('MAM', (3, 4, 5)), ('JJA', (6, 7, 8)), ('SON', (9, 10, 11)), ('all', tuple(range(1, 13))))
+
+
+def losses(night, dark, seen, slot, est, known):
+    """The usable time (by the cloud sensor) the telescope did not watch, by where it lies:
+    whole nights without a frame, before the night's first frame (opened late: it waits for
+    a person every night), after its last (closed by something and not opened again without a
+    person), between (opened again later).  Expected hours: the sensor's P(clear+good)."""
+    use = np.where(known & ~seen, est[:, 0] + est[:, 1], 0.0) * SLOT * 24
+    keys = np.array([d.toordinal() for d in night])
+    first, last = {}, {}
+    for k, j in zip(keys[seen], dark[seen]):
+        first[k] = min(first.get(k, 9e9), j)
+        last[k] = max(last.get(k, -9e9), j)
+    where = np.full(len(dark), 'none', dtype=object)
+    for i in np.flatnonzero(use > 0):
+        k = keys[i]
+        if k not in first:
+            where[i] = 'whole'
+        elif dark[i] < first[k]:
+            where[i] = 'before'
+        elif dark[i] > last[k]:
+            where[i] = 'after'
+        else:
+            where[i] = 'inside'
+    out = ["usable time not watched (hours expected from the cloud sensor), by where it lies in the night:",
+           f"{'year':6s} {'watched':>8s} {'lost':>6s} {'share':>6s} | {'whole nights':>12s} {'opened late':>11s} "
+           f"{'closed early':>12s} {'gaps':>6s}"]
+    yr = np.array([d.year for d in night])
+    for y in sorted(set(yr)):
+        m = yr == y
+        lost = use[m].sum()
+        wat = (m & seen & (slot <= 1)).sum() * SLOT * 24
+        w = [use[m & (where == x)].sum() for x in ('whole', 'before', 'after', 'inside')]
+        sh = lost / (wat + lost) if wat + lost else float('nan')
+        out.append(f"{y:<6d} {wat:8.0f} {lost:6.0f} {sh:6.0%} | {w[0]:12.0f} {w[1]:11.0f} {w[2]:12.0f} {w[3]:6.0f}")
+    return out
 
 
 def persistence(night, seen, slot, est, known):
