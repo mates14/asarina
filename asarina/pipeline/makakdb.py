@@ -346,7 +346,8 @@ def cloud_sensor(first, last, meteo=METEO):
                     try:
                         k = t.index('true') if 'true' in t else t.index('false')
                         x = float(t[k + 1])
-                        ts = dt.datetime.fromisoformat(f'{t[1]}T{t[2][:12]}').replace(tzinfo=dt.timezone.utc)
+                        stamp = t[1][:23] if 'T' in t[1] else f'{t[1]}T{t[2][:12]}'    # 'T' until 2018
+                        ts = dt.datetime.fromisoformat(stamp).replace(tzinfo=dt.timezone.utc)
                     except (ValueError, IndexError):
                         continue
                     jd.append(ts.timestamp() / 86400 + 2440587.5)
@@ -368,6 +369,8 @@ def sun_alt(jd):
 
 CATS = ('clear', 'good', 'cloudy')
 SENSOR_BIN = 1.0        # the cloud sensor's value bins for its calibration on Makak
+SENSOR_ERAS = ('2019-01-01',)   # the sensor changed (none in the D50 log 2018-08..2019-06):
+                                # each era is calibrated on its own
 SENSOR_MIN_N = 30       # slots a (month, bin) needs, else the season's (3 months') bins
 SENSOR_LOW_PCT = 5      # below this percentile of the sensor in the month's watched steps a
                         # closed step is cloudy: when it is ugly Makak is closed, so the ugly
@@ -432,16 +435,19 @@ def cmd_sky(args):
         for k, a0, a1 in zip(keys, starts, np.append(starts[1:], len(ii))):
             sens[k] = np.median(vv[a0:a1])
     night = np.array([to_date(j - 0.5) for j in dark])          # the night starts at noon UT
-    month = np.array([d.month for d in night])
+    era = np.searchsorted(np.array(SENSOR_ERAS, dtype='datetime64[D]'), np.array(night, dtype='datetime64[D]'), side='right')
+    month = np.array([d.month for d in night]) + 100 * era      # calendar month, per sensor era
     sbin = np.where(np.isfinite(sens), np.floor(np.nan_to_num(sens) / SENSOR_BIN), -999).astype(int)
     # calibration: P(category | calendar month, sensor bin) from the watched steps
     cal = seen & np.isfinite(sens)
     table3 = {}
-    for m in range(1, 13):
+    MONTHS = [e * 100 + m for e in range(len(SENSOR_ERAS) + 1) for m in range(1, 13)]
+    for m in MONTHS:
         for b in np.unique(sbin[cal & (month == m)]):
             sel = cal & (month == m) & (sbin == b)
             if sel.sum() < SENSOR_MIN_N:      # widen to the season
-                near = np.isin(month, [(m - 2) % 12 + 1, m, m % 12 + 1])
+                e, mm = divmod(m, 100)
+                near = np.isin(month, [e * 100 + (mm - 2) % 12 + 1, m, e * 100 + mm % 12 + 1])
                 sel = cal & near & (sbin == b)
             if sel.sum() >= SENSOR_MIN_N:
                 table3[m, b] = np.bincount(slot[sel], minlength=3) / sel.sum()
@@ -460,7 +466,7 @@ def cmd_sky(args):
             return np.array([0.0, 0.0, 1.0])
         return table3[m, min(bs, key=lambda x: abs(x - b))]
     low = {m: (np.percentile(sens[cal & (month == m)], SENSOR_LOW_PCT)
-               if (cal & (month == m)).sum() > 50 else np.nan) for m in range(1, 13)}
+               if (cal & (month == m)).sum() > 50 else np.nan) for m in MONTHS}
     est = np.zeros((len(dark), 3))
     known = np.zeros(len(dark), bool)
     for k in np.flatnonzero(~seen & np.isfinite(sens)):
@@ -469,14 +475,16 @@ def cmd_sky(args):
             est[k] = pr
             known[k] = True
     hdr = [f"closed steps below the sensor's {SENSOR_LOW_PCT}th percentile of the watched ones are cloudy; "
-           "by month: " + ' '.join(f'{m}:{low[m]:.1f}' for m in range(1, 13)),
-           "cloud sensor calibrated on Makak, P(clear/good/cloudy) by sensor value (all months):"]
-    for b in sorted({k[1] for k in table3}):
-        sel = cal & (sbin == b)
-        if sel.sum() >= SENSOR_MIN_N:
-            pc = np.bincount(slot[sel], minlength=3) / sel.sum()
-            hdr.append(f"  sensor {b * SENSOR_BIN:5.1f}..{(b + 1) * SENSOR_BIN:<5.1f} n {sel.sum():6d}  "
-                       + '  '.join(f'{c} {x:4.0%}' for c, x in zip(CATS, pc)))
+           "by month (era.month): " + ' '.join(f'{m // 100}.{m % 100}:{low[m]:.1f}' for m in MONTHS if np.isfinite(low[m])),
+           "cloud sensor calibrated on the telescope, P(category) by sensor value (all months), per sensor era:"]
+    for e in range(len(SENSOR_ERAS) + 1):
+        hdr.append(f" era {e} ({'until' if e == 0 else 'from'} {SENSOR_ERAS[min(e, len(SENSOR_ERAS) - 1)]}):")
+        for b in sorted({k[1] for k in table3 if k[0] // 100 == e}):
+            sel = cal & (sbin == b) & (month // 100 == e)
+            if sel.sum() >= SENSOR_MIN_N:
+                pc = np.bincount(slot[sel], minlength=3) / sel.sum()
+                hdr.append(f"  sensor {b * SENSOR_BIN:5.1f}..{(b + 1) * SENSOR_BIN:<5.1f} n {sel.sum():6d}  "
+                           + '  '.join(f'{c} {x:4.0%}' for c, x in zip(CATS, pc) if c != '-'))
     print('\n'.join(hdr))
 
     def table(key, label):
