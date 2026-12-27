@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""
+The old BART wide field (SBIG ST-8, ~17"/px; the INTEGRAL OMC simulator, for a while two identical
+cameras with V and I): gather every frame of it - objects, darks, flats, failed ones - from the
+old scattered trees into one archive ordered by date.
+
+  bartwf.py scan DB ROOT...      header (and data fingerprint) of every FITS of ST-8 shape under ROOTs
+  bartwf.py report DB            what was found: by year, shape, type, filter, duplicates
+
+The frames are recognised by the detector (1530x1020 / 1536x1024 and their 2x2, 3x3 binnings),
+not by their pixel scale: darks and flats have no WCS.  A copy of the same frame in another format
+(.fits, .fitz, .gz) has the same data fingerprint (md5 of the pixel values as float32) - unless a
+lossy compression changed them; then (time, exposure, shape) tells.  Nothing is moved: the
+sources stay as they are.
+"""
+
+import hashlib
+import json
+import os
+import sqlite3
+import sys
+import time
+import warnings
+import zlib
+from concurrent.futures import ProcessPoolExecutor
+
+SHAPES = {(1530, 1020), (1536, 1024), (765, 510), (768, 512), (510, 340), (512, 341)}
+EXTS = ('.fits', '.fit', '.fts', '.fitz', '.fits.gz', '.fit.gz', '.fts.gz', '.fz', '.fits.fz',
+        '.fits.bz2', '.fz.gz')
+SKIP_DIRS = {'.git', '__pycache__', 'ecsv', 'lost+found', '.snapshot', '.zfs'}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files (
+    path TEXT PRIMARY KEY, size INTEGER, mtime REAL, hdu INTEGER,
+    nx INTEGER, ny INTEGER, bitpix INTEGER, md5 TEXT, header BLOB, error TEXT, scanned REAL);
+CREATE TABLE IF NOT EXISTS other (path TEXT PRIMARY KEY, nx INTEGER, ny INTEGER, error TEXT);
+CREATE TABLE IF NOT EXISTS roots (root TEXT PRIMARY KEY, started REAL, finished REAL, nfiles INTEGER);
+CREATE INDEX IF NOT EXISTS files_md5 ON files (md5);
+"""
+
+
+def is_fits(name):
+    n = name.lower()
+    return n.endswith(EXTS)
+
+
+def walk(root):
+    for dirpath, dirnames, files in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for f in sorted(files):
+            if is_fits(f):
+                p = os.path.join(dirpath, f)
+                if not os.path.islink(p):
+                    yield p
+
+
+def look(path):
+    """(path, record) - record: dict for an ST-8 frame, or ('other', nx, ny, error)."""
+    import numpy as np
+    from astropy.io import fits
+    warnings.simplefilter('ignore')
+    try:
+        st = os.stat(path)
+        with fits.open(path, memmap=False, lazy_load_hdus=True) as h:
+            for i, hdu in enumerate(h):
+                hd = hdu.header
+                if hd.get('NAXIS', 0) == 2:
+                    break
+            else:
+                return path, ('other', None, None, 'no 2-d image')
+            nx, ny = hd.get('NAXIS1'), hd.get('NAXIS2')
+            if (nx, ny) not in SHAPES:
+                return path, ('other', nx, ny, None)
+            data = hdu.data
+            md5 = hashlib.md5(np.ascontiguousarray(data, dtype='<f4').tobytes()).hexdigest()
+            # the primary header too when the image is in an extension (tile compression)
+            text = (h[0].header.tostring(sep='\n') + '\n' if i else '') + hd.tostring(sep='\n')
+            return path, dict(size=st.st_size, mtime=st.st_mtime, hdu=i, nx=nx, ny=ny,
+                              bitpix=hd.get('BITPIX'), md5=md5,
+                              header=zlib.compress(text.encode('ascii', 'replace')), error=None)
+    except Exception as e:      # unreadable: kept, a failed frame is still a frame
+        return path, ('other', None, None, f'{type(e).__name__}: {e}'[:300])
+
+
+def cmd_scan(dbpath, roots, workers=2):
+    db = sqlite3.connect(dbpath)
+    db.executescript(SCHEMA)
+    done = {r[0] for r in db.execute("SELECT path FROM files UNION SELECT path FROM other")}
+    for root in roots:
+        root = os.path.realpath(root)
+        db.execute("INSERT OR REPLACE INTO roots VALUES (?, ?, NULL, NULL)", (root, time.time()))
+        db.commit()
+        todo = (p for p in walk(root) if p not in done)
+        n = 0
+        with ProcessPoolExecutor(workers) as ex:
+            for path, r in ex.map(look, todo, chunksize=16):
+                if isinstance(r, dict):
+                    db.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                               (path, r['size'], r['mtime'], r['hdu'], r['nx'], r['ny'], r['bitpix'],
+                                r['md5'], r['header'], r['error'], time.time()))
+                else:
+                    db.execute("INSERT OR REPLACE INTO other VALUES (?,?,?,?)", (path,) + r[1:])
+                done.add(path)
+                n += 1
+                if n % 2000 == 0:
+                    db.commit()
+                    print(f'{time.strftime("%F %T")} {root}: {n} files', file=sys.stderr, flush=True)
+        db.execute("UPDATE roots SET finished = ?, nfiles = ? WHERE root = ?", (time.time(), n, root))
+        db.commit()
+        print(f'{time.strftime("%F %T")} {root}: done, {n} files', file=sys.stderr, flush=True)
+
+
+def header(blob):
+    from astropy.io import fits
+    return fits.Header.fromstring(zlib.decompress(blob).decode('ascii', 'replace'), sep='\n')
+
+
+def cmd_report(dbpath):
+    import collections
+    db = sqlite3.connect(dbpath)
+    n, u = db.execute("SELECT count(*), count(DISTINCT md5) FROM files").fetchone()
+    print(f"ST-8 shaped files {n}, distinct data {u}")
+    print("other FITS:", db.execute("SELECT count(*), sum(error IS NOT NULL) FROM other").fetchone())
+    for row in db.execute("SELECT nx, ny, count(*), count(DISTINCT md5) FROM files GROUP BY 1, 2"):
+        print("  shape %dx%d: %d files, %d distinct" % row)
+    for row in db.execute("SELECT root, nfiles, finished IS NOT NULL FROM roots"):
+        print("  root", *row)
+    keys = collections.Counter()
+    for (blob,) in db.execute("SELECT header FROM files ORDER BY random() LIMIT 3000"):
+        keys.update(header(blob).keys())
+    print("header keys in a sample of 3000:", ' '.join(f'{k}:{c}' for k, c in keys.most_common(60)))
+
+
+if __name__ == '__main__':
+    if len(sys.argv) >= 4 and sys.argv[1] == 'scan':
+        cmd_scan(sys.argv[2], sys.argv[3:], int(os.environ.get('BARTWF_WORKERS', '2')))
+    elif len(sys.argv) == 3 and sys.argv[1] == 'report':
+        cmd_report(sys.argv[2])
+    else:
+        sys.exit(__doc__)
