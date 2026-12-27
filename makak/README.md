@@ -178,6 +178,13 @@ the weight goes with the zeropoint. The WCS guess is kept as it is (clouds)
 only within its own night: after a tilt change the frame is field-solved
 (asarina 9f0cafa).
 
+## Photometry database and sky statistics (2026-12)
+
+The reprocessed frames go into the database `makak` on hog (`asarina/pipeline/makakdb.py`), and
+the zero point's jitter gives clear / good / cloudy for each frame. From that, together with the D50
+cloud sensor and D50's raw archive, come the Ondřejov sky statistics at hog /makak/sky/ and
+/makak/sky/d50/. See `docs/sky-statistics.md`.
+
 ## Deployed on morpheus 2026-10-26
 
 `makak-asarina` + `makak-web` replace `makak-crawl` + `makak-plot` (unit files in
