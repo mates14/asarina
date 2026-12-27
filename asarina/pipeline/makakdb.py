@@ -661,6 +661,52 @@ def persistence(night, seen, wp, est, known):
     return out
 
 
+YEAR_MAX_UNKNOWN = 0.2     # a month enters the average year when at most this share is unknown
+
+
+def _year_plot(months, parts, tot, unk, outdir, plt):
+    """The average year: for each calendar month the shares summed over the months with at most
+    YEAR_MAX_UNKNOWN unknown (so the sensor's gaps do not bias it), the hours = the shares times
+    the month's mean dark time.  Writes year.png; returns the years used per calendar month."""
+    cal = months % 12
+    use = unk <= YEAR_MAX_UNKNOWN * (tot + unk)
+    share = np.zeros((len(parts), 12))
+    dark = np.zeros(12)
+    nyear = np.zeros(12, int)
+    for m in range(12):
+        sel = (cal == m) & use
+        nyear[m] = sel.sum()
+        dark[m] = (tot + unk)[cal == m].mean()
+        if sel.any():
+            share[:, m] = [p[3][sel].sum() / tot[sel].sum() for p in parts]
+    fig, axs = plt.subplots(1, 2, figsize=(13, 4.8))
+    x = np.arange(12)
+    names = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+    for ax, hours in zip(axs, (True, False)):
+        bottom = np.zeros(12)
+        for (lab, col, hatch, _), v in zip(parts, share):
+            v = v * dark if hours else v
+            ax.bar(x, v, bottom=bottom, color=col, hatch=hatch, label=lab, width=0.8,
+                   edgecolor='white' if hatch else 'none', linewidth=0)
+            bottom += v
+        usable = sum(share[i] for i, p in enumerate(parts) if not p[0].startswith('cloudy'))
+        for m in range(12):
+            top = usable[m] * (dark[m] if hours else 1)
+            ax.text(m, top, f'{usable[m] * dark[m]:.0f} h' if hours else f'{usable[m]:.0%}',
+                    ha='center', va='bottom', fontsize=8, color='#1a4f73')
+        ax.set_xticks(x, names)
+        ax.spines[['top', 'right']].set_visible(False)
+    axs[0].set_ylabel('hours a month, Sun < %g\u00b0' % SUN_ALT)
+    axs[0].set_title('average month: usable (clear+good) hours on top', fontsize=10)
+    axs[1].set_ylabel('share of the dark time')
+    axs[1].set_title('years used: ' + ' '.join(str(n) for n in nyear), fontsize=10)
+    axs[0].legend(ncol=3, fontsize=8, frameon=False, loc='lower left', bbox_to_anchor=(0, 1.08))
+    fig.tight_layout()
+    fig.savefig(os.path.join(outdir, 'year.png'), dpi=110)
+    plt.close(fig)
+    return nyear
+
+
 def _sky_page(night, seen, wp, est, known, lines, outdir):
     import html as H
     import matplotlib
@@ -699,6 +745,7 @@ def _sky_page(night, seen, wp, est, known, lines, outdir):
     fig.tight_layout()
     fig.savefig(os.path.join(outdir, 'sky.png'), dpi=110)
     plt.close(fig)
+    nyear = _year_plot(months, parts, tot, unk, outdir, plt)
     with open(os.path.join(outdir, 'index.html'), 'w') as f:
         f.write(f"""<!doctype html><meta charset=utf-8><title>The Ondřejov sky, by Makak</title>
 <style>body{{font-family:sans-serif;max-width:1200px;margin:1em auto;padding:0 1em}} pre{{font-size:12px}}</style>
@@ -719,6 +766,11 @@ limits moved by hand to get something observed: high humidity, a borderline sky.
 <p>Below the tables by year and month: night to night, for long-term scheduling - the chance
 that a good night is followed by a good one (P(g|g)), that a bad one is followed by a good one
 (P(g|b)), and the lengths of the good and bad series, for several limits of a good night.</p>
+<h2>The average year</h2>
+<p>Each calendar month over the years with at most {YEAR_MAX_UNKNOWN:.0%} of its dark time unknown
+(years used per month above the right plot); hours = the shares times the month's mean dark time.</p>
+<img src=year.png style="max-width:100%">
+<h2>Month by month</h2>
 <img src=sky.png style="max-width:100%">
 <pre>{H.escape(chr(10).join(lines))}</pre>
 """)
