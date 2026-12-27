@@ -325,7 +325,8 @@ def failed_frames(state):
 
 
 METEO = '~/meteo'       # D50's rts2-meteo-YYYYMMDD.log (the CLOUD sensor), see makak/README
-SLOT = 5 / 1440         # days: the statistics' time step
+SLOT = 5 / 1440
+SOURCE = 'Makak'    # whose frames the sky statistics are from (set by sky)         # days: the statistics' time step
 CLOUD_CLEAR_PCT = 10    # the thick-cloud limit of a month: this percentile of the sensor
                         # in that month's slots Makak saw clear
 
@@ -386,27 +387,31 @@ def cmd_sky(args):
     sensor value - and are counted with those shares (mostly cloudy, a few per cent fine
     while Makak stood).  Unknown: no frames and no sensor."""
     import datetime as dt
-    global CATS
+    global CATS, SOURCE
+    SOURCE = 'Makak' if args.source == 'makak' else args.source + (' (raw)' if args.raw else '')
     db = connect()
     cur = db.cursor()
+    cur.execute("SELECT jd, zpjitter, quality FROM img ORDER BY jd")
+    rows = cur.fetchall()
+    mjd = np.array([r[0] for r in rows])
+    jit = np.array([np.nan if r[1] is None else r[1] for r in rows])
+    q = np.array([r[2] for r in rows])
+    mcat = np.where((q != 0) | ~(jit <= MAX_JITTER), 2, np.where(jit <= CLEAR_JITTER, 0, 1))
+    if args.state:
+        f = failed_frames(args.state)
+        fj = np.array([x for v in f.values() for x in v])
+        mjd, mcat = np.concatenate([mjd, fj]), np.concatenate([mcat, np.full(len(fj), 2)])
     if args.source != 'makak':
-        # a telescope's raw archive (skyframes): solved = something seen, the null version
-        CATS = ('seen', '-', 'unsolved')
+        # a telescope's raw archive (skyframes): solved = something seen, the null version;
+        # converted to clear/good/cloudy by Makak on the steps both watched (unless --raw)
+        if args.raw:
+            CATS = ('seen', '-', 'unsolved')
         cur.execute("SELECT jd, solved FROM frames WHERE telescope = %s ORDER BY jd", (args.source,))
         rows = cur.fetchall()
         jd = np.array([r[0] for r in rows])
         cat = np.where(np.array([r[1] for r in rows]), 0, 2)
     else:
-        cur.execute("SELECT jd, zpjitter, quality FROM img ORDER BY jd")
-        rows = cur.fetchall()
-        jd = np.array([r[0] for r in rows])
-        jit = np.array([np.nan if r[1] is None else r[1] for r in rows])
-        q = np.array([r[2] for r in rows])
-        cat = np.where((q != 0) | ~(jit <= MAX_JITTER), 2, np.where(jit <= CLEAR_JITTER, 0, 1))
-    if args.state and args.source == 'makak':
-        f = failed_frames(args.state)
-        fj = np.array([x for v in f.values() for x in v])
-        jd, cat = np.concatenate([jd, fj]), np.concatenate([cat, np.full(len(fj), 2)])
+        jd, cat = mjd, mcat
     first = dt.date.fromisoformat(args.since) if args.since else None
     j0 = np.floor(jd.min() - 0.5) + 0.5 if first is None else \
         (dt.datetime(first.year, first.month, first.day, 12, tzinfo=dt.timezone.utc).timestamp() / 86400 + 2440587.5)
@@ -421,6 +426,11 @@ def cmd_sky(args):
     seen = counts.sum(1) > 0
     slot = np.full(len(dark), -1)
     slot[seen] = counts[seen].argmax(1)
+    wp = np.zeros((len(dark), 3))           # the watched steps' categories, as weights
+    wp[seen, slot[seen]] = 1
+    conv = []
+    if args.source != 'makak' and not args.raw:
+        wp, conv = convert_by_makak(dark, seen, slot, mjd, mcat)
     # the cloud sensor, the step median
     to_date = lambda j: dt.datetime.fromtimestamp((j - 2440587.5) * 86400, dt.timezone.utc).date()
     sj, sv = cloud_sensor(to_date(dark[0]), to_date(dark[-1]), args.meteo)
@@ -450,7 +460,7 @@ def cmd_sky(args):
                 near = np.isin(month, [e * 100 + (mm - 2) % 12 + 1, m, e * 100 + mm % 12 + 1])
                 sel = cal & near & (sbin == b)
             if sel.sum() >= SENSOR_MIN_N:
-                table3[m, b] = np.bincount(slot[sel], minlength=3) / sel.sum()
+                table3[m, b] = wp[sel].sum(0) / sel.sum()
     # a bin without enough watched steps: below the month's calibrated range it is cloudy -
     # when it is ugly Makak is simply closed, so the low (ugly) end is barely sampled and the
     # nearest calibrated bin would be too optimistic; above the range (or in a hole) the
@@ -482,19 +492,19 @@ def cmd_sky(args):
         for b in sorted({k[1] for k in table3 if k[0] // 100 == e}):
             sel = cal & (sbin == b) & (month // 100 == e)
             if sel.sum() >= SENSOR_MIN_N:
-                pc = np.bincount(slot[sel], minlength=3) / sel.sum()
+                pc = wp[sel].sum(0) / sel.sum()
                 hdr.append(f"  sensor {b * SENSOR_BIN:5.1f}..{(b + 1) * SENSOR_BIN:<5.1f} n {sel.sum():6d}  "
                            + '  '.join(f'{c} {x:4.0%}' for c, x in zip(CATS, pc) if c != '-'))
     print('\n'.join(hdr))
 
     def table(key, label):
         kk = np.array([key(d) for d in night])
-        lines = [f"{label:8s} {'dark h':>6s} | Makak: {'clear':>5s} {'good':>5s} {'cloudy':>6s} | "
+        lines = [f"{label:8s} {'dark h':>6s} | {SOURCE.split()[0][:5]:>5s}: {'clear':>5s} {'good':>5s} {'cloudy':>6s} | "
                  f"closed, by the sensor: {'clear':>5s} {'good':>5s} {'cloudy':>6s} | unknown | "
                  f"share: clear  good cloudy"]
         for k in sorted(set(kk)):
             m = kk == k
-            mk = [((slot == i) & m & seen).sum() * SLOT * 24 for i in range(3)]
+            mk = [wp[m & seen, i].sum() * SLOT * 24 for i in range(3)]
             es = [est[m & known, i].sum() * SLOT * 24 for i in range(3)]
             unk = (m & ~seen & ~known).sum() * SLOT * 24
             tot = sum(mk) + sum(es)
@@ -505,12 +515,12 @@ def cmd_sky(args):
 
     lines = hdr + [''] + table(lambda d: f'{d.year}', 'year') + [''] + \
         table(lambda d: f'{d.month:02d}', 'month') + [''] + \
-        persistence(night, seen, slot, est, known) + [''] + \
-        losses(night, dark, seen, slot, est, known) + [''] + \
+        conv + persistence(night, seen, wp, est, known) + [''] + \
+        losses(night, dark, seen, wp, est, known) + [''] + \
         table(lambda d: f'{d.year}-{d.month:02d}', 'yyyy-mm')
     print('\n'.join(lines[len(hdr):]))
     if args.out:
-        _sky_page(night, seen, slot, est, known, lines, args.out)
+        _sky_page(night, seen, wp, est, known, lines, args.out)
 
 
 GOOD_NIGHT = (0.25, 0.5, 0.75)   # a good night: this share of its dark time usable (clear+good)
@@ -518,7 +528,42 @@ MAX_UNKNOWN = 0.2               # a night with more unknown time breaks the seri
 SEASONS = (('DJF', (12, 1, 2)), ('MAM', (3, 4, 5)), ('JJA', (6, 7, 8)), ('SON', (9, 10, 11)), ('all', tuple(range(1, 13))))
 
 
-def losses(night, dark, seen, slot, est, known):
+CONV_MIN_N = 50     # common steps a (calendar month, seen/unsolved) needs, else all months
+
+
+def convert_by_makak(dark, seen, slot, mjd, mcat):
+    """Another telescope's seen (0) / unsolved (2) steps as P(clear, good, cloudy), the share of
+    Makak's categories on the steps both watched, by calendar month: astrometry passes through
+    some cloud, and the clear/good ratio is seasonal (winter ~85% clear, summer ~50%).  Returns
+    (weights, report lines)."""
+    import datetime as dt
+    idx = np.searchsorted(dark, mjd, side='right') - 1
+    ok = (idx >= 0) & (mjd < dark[np.clip(idx, 0, None)] + SLOT)
+    c = np.zeros((len(dark), 3))
+    np.add.at(c, (idx[ok], mcat[ok]), 1)
+    mseen = c.sum(1) > 0
+    mslot = c.argmax(1)
+    month = np.array([dt.datetime.fromtimestamp((j - 2440587.5) * 86400 - 43200, dt.timezone.utc).month
+                      for j in dark])
+    both = seen & mseen
+    wp = np.zeros((len(dark), 3))
+    out = ["converted to Makak's clear/good/cloudy on the steps both watched (by calendar month):",
+           f"{'month':6s} {'n seen':>7s} {'clear':>6s} {'good':>6s} {'cloudy':>6s} | {'n unsolved':>10s} {'clear':>6s} {'good':>6s} {'cloudy':>6s}"]
+    for m in range(1, 13):
+        row = []
+        for d in (0, 2):
+            sel = both & (slot == d) & (month == m)
+            if sel.sum() < CONV_MIN_N:
+                sel = both & (slot == d)
+            p = np.bincount(mslot[sel], minlength=3) / max(sel.sum(), 1)
+            wp[seen & (slot == d) & (month == m)] = p
+            row.append((sel.sum(), p))
+        out.append(f"{m:02d}     {row[0][0]:7d} " + ' '.join(f'{x:6.0%}' for x in row[0][1]) +
+                   f" | {row[1][0]:10d} " + ' '.join(f'{x:6.0%}' for x in row[1][1]))
+    return wp, out + ['']
+
+
+def losses(night, dark, seen, wp, est, known):
     """The usable time (by the cloud sensor) the telescope did not watch, by where it lies:
     whole nights without a frame, before the night's first frame (opened late: it waits for
     a person every night), after its last (closed by something and not opened again without a
@@ -547,21 +592,21 @@ def losses(night, dark, seen, slot, est, known):
     for y in sorted(set(yr)):
         m = yr == y
         lost = use[m].sum()
-        wat = (m & seen & (slot <= 1)).sum() * SLOT * 24
+        wat = wp[m & seen, :2].sum() * SLOT * 24
         w = [use[m & (where == x)].sum() for x in ('whole', 'before', 'after', 'inside')]
         sh = lost / (wat + lost) if wat + lost else float('nan')
         out.append(f"{y:<6d} {wat:8.0f} {lost:6.0f} {sh:6.0%} | {w[0]:12.0f} {w[1]:11.0f} {w[2]:12.0f} {w[3]:6.0f}")
     return out
 
 
-def persistence(night, seen, slot, est, known):
+def persistence(night, seen, wp, est, known):
     """For long-term scheduling: is a good night followed by a good one?  Per night the
     usable share of the dark time (Makak's clear+good, plus the sensor's estimate for the
     closed time); for several limits of a good night, by season: P(good tonight), P(good
     tomorrow | good tonight), P(good tomorrow | bad tonight), and the lengths of the good and
     bad series (consecutive nights; an unknown night ends a series)."""
     import datetime as dt
-    use = (seen & (slot <= 1)).astype(float) + np.where(known & ~seen, est[:, 0] + est[:, 1], 0)
+    use = np.where(seen, wp[:, 0] + wp[:, 1], 0) + np.where(known & ~seen, est[:, 0] + est[:, 1], 0)
     unk = ~seen & ~known
     days = sorted(set(night))
     d0 = days[0]
@@ -616,7 +661,7 @@ def persistence(night, seen, slot, est, known):
     return out
 
 
-def _sky_page(night, seen, slot, est, known, lines, outdir):
+def _sky_page(night, seen, wp, est, known, lines, outdir):
     import html as H
     import matplotlib
     matplotlib.use('Agg')
@@ -626,12 +671,12 @@ def _sky_page(night, seen, slot, est, known, lines, outdir):
     months = np.arange(ym.min(), ym.max() + 1)
     hs = SLOT * 24
     parts = []          # (label, colour, hatch, hours per month), bottom up: each category
-    src = 'Makak' if CATS[0] == 'clear' else 'D50'      # measured, then its estimate from the sensor
+    src = SOURCE.split()[0]     # measured, then its estimate from the sensor
     for i, (c, col) in enumerate(zip(CATS, ('#2a7fb8', '#8cc5e3', '#9a9a9a'))):
         if c == '-':
             continue
         parts.append((f'{c} ({src})', col, None,
-                      np.array([((ym == m) & seen & (slot == i)).sum() * hs for m in months])))
+                      np.array([wp[(ym == m) & seen, i].sum() * hs for m in months])))
         parts.append((f'{c} (sensor, closed)', col, '////',
                       np.array([est[(ym == m) & known, i].sum() * hs for m in months])))
     unk = np.array([((ym == m) & ~seen & ~known).sum() * hs for m in months])
@@ -657,8 +702,8 @@ def _sky_page(night, seen, slot, est, known, lines, outdir):
     with open(os.path.join(outdir, 'index.html'), 'w') as f:
         f.write(f"""<!doctype html><meta charset=utf-8><title>The Ondřejov sky, by Makak</title>
 <style>body{{font-family:sans-serif;max-width:1200px;margin:1em auto;padding:0 1em}} pre{{font-size:12px}}</style>
-<h1>The Ondřejov sky, as {"Makak" if CATS[0] == 'clear' else "D50"} saw it</h1>
-{"" if CATS[0] == 'clear' else "<p><b>D50, the null version:</b> a step is <b>seen</b> when at least one of D50's frames in it was solved by astrometry.net, <b>unsolved</b> when D50 took frames but none was solved (the archive's bad directories). The Makak definitions below (clear/good/cloudy by the zero point's jitter) do not apply; the cloud sensor's part does, calibrated on D50.</p>"}
+<h1>The Ondřejov sky, as {SOURCE.split()[0]} saw it</h1>
+{"" if SOURCE == 'Makak' else "<p><b>%s, converted by Makak:</b> a step is seen when at least one of its frames was solved by astrometry.net, unsolved when it took frames but none was solved (the archive's bad directories). Each is turned into clear / good / cloudy by the shares Makak saw on the steps both watched, for each calendar month (the table under the plot): astrometry passes through some cloud, and the share of clear among the usable time is seasonal, about 85%% in winter and 50%% in summer. So single years are smoothed; the averages and the season hold. The cloud sensor is calibrated on these converted steps. Before 2019 the sensor is an older one, with no Makak to compare.</p>" % SOURCE if 'raw' not in SOURCE else "<p><b>D50, the null version:</b> a step is <b>seen</b> when at least one of D50's frames in it was solved by astrometry.net, <b>unsolved</b> when D50 took frames but none was solved (the archive's bad directories). The Makak definitions below (clear/good/cloudy by the zero point's jitter) do not apply; the cloud sensor's part does, calibrated on D50.</p>"}
 <p>The dark time (Sun below {SUN_ALT:g}°) in {SLOT * 1440:g}-minute steps. A step with Makak
 frames (one every ~13 s) is <b>clear</b> when the frames' zero point scatters by &le; {CLEAR_JITTER} mag
 over 11 neighbours (~2.5 min), <b>good</b> when &le; {MAX_JITTER}, else <b>cloudy</b>
@@ -722,6 +767,7 @@ def main(argv=None):
     k = sub.add_parser('sky')
     k.add_argument('--since', help='YYYY-MM-DD')
     k.add_argument('--out', help='write index.html and sky.png here')
+    k.add_argument('--raw', action='store_true', help="another telescope's seen/unsolved as they are, not converted by Makak")
     k.add_argument('--source', default='makak', help="makak, or a telescope in table frames (skyframes), e.g. D50")
     k.add_argument('--meteo', default=METEO, help="D50's meteo logs (the cloud sensor)")
     k.add_argument('--state', default=STATE, help='the reprocess state (failed frames = cloudy); "" for none')
