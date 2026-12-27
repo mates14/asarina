@@ -521,11 +521,29 @@ def cmd_sky(args):
     print('\n'.join(lines[len(hdr):]))
     if args.out:
         _sky_page(night, seen, wp, est, known, lines, args.out)
+    if args.export:
+        export_steps(args.export, dark, night, seen, wp, est, known)
 
 
 GOOD_NIGHT = (0.25, 0.5, 0.75)   # a good night: this share of its dark time usable (clear+good)
 MAX_UNKNOWN = 0.2               # a night with more unknown time breaks the series
 SEASONS = (('DJF', (12, 1, 2)), ('MAM', (3, 4, 5)), ('JJA', (6, 7, 8)), ('SON', (9, 10, 11)), ('all', tuple(range(1, 13))))
+
+
+def export_steps(path, dark, night, seen, wp, est, known):
+    """Every dark step: its start (JD, UTC), the night (date of its evening), where its sky comes
+    from (W watched, S the cloud sensor while closed, U unknown) and P(clear, good, cloudy) - for
+    the weather simulations of the scheduler (docs/weather-simulation.md)."""
+    import gzip
+    import datetime as dt
+    src = np.where(seen, 'W', np.where(known, 'S', 'U'))
+    p = np.where(seen[:, None], wp, np.where(known[:, None], est, np.nan))
+    with gzip.open(path, 'wt') as f:
+        f.write(f"# Ondřejov dark time (Sun < {SUN_ALT:g} deg) in {SLOT * 1440:g}-min steps, source {SOURCE}, "
+                f"written {dt.datetime.now(dt.timezone.utc):%Y-%m-%d}\n")
+        f.write("# jd_start night src p_clear p_good p_cloudy\n")
+        for j, n, s_, q in zip(dark, night, src, p):
+            f.write(f"{j:.6f} {n:%Y-%m-%d} {s_} " + ' '.join('nan' if np.isnan(x) else f'{x:.3f}' for x in q) + '\n')
 
 
 CONV_MIN_N = 50     # common steps a (calendar month, seen/unsolved) needs, else all months
@@ -819,6 +837,7 @@ def main(argv=None):
     k = sub.add_parser('sky')
     k.add_argument('--since', help='YYYY-MM-DD')
     k.add_argument('--out', help='write index.html and sky.png here')
+    k.add_argument('--export', help='write every dark step and its P(clear, good, cloudy) here (.txt.gz)')
     k.add_argument('--raw', action='store_true', help="another telescope's seen/unsolved as they are, not converted by Makak")
     k.add_argument('--source', default='makak', help="makak, or a telescope in table frames (skyframes), e.g. D50")
     k.add_argument('--meteo', default=METEO, help="D50's meteo logs (the cloud sensor)")
