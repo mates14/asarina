@@ -4,7 +4,8 @@ How much usable sky Ondřejov has, how it comes in series of nights, and how muc
 the telescopes actually used. The pages:
 
 - https://hog.asu.cas.cz/makak/sky/ - Makak, 2022-09 to 2026-10, clear / good / cloudy;
-- https://hog.asu.cas.cz/makak/sky/d50/ - D50, 2016-2026, the null version (something seen / not).
+- https://hog.asu.cas.cz/makak/sky/d50/ - D50, 2016-2026, clear / good / cloudy converted by Makak from
+  the null version (something seen / not).
 
 Code: `asarina/pipeline/makakdb.py` (database and statistics), `asarina/pipeline/skyframes.py`
 (a telescope's frames from its raw archive). Data: database `makak` on hog.
@@ -57,6 +58,13 @@ Dark time is Sun below −12° at Ondřejov, cut into 5-min steps.
   - D50 (`--source D50`, the null version): **seen** when at least one frame was solved by
     astrometry.net, **unsolved** when frames were taken but none solved. A frame that fails goes to
     a `bad` directory of the archive, always so (a few are there wrongly; neglected).
+- **Converting D50 by Makak** (default; `--raw` keeps seen / unsolved): on the steps both
+  watched, the shares of Makak's clear / good / cloudy among D50's seen and among its unsolved
+  steps, for each calendar month, become each D50 step's weights. Astrometry passes through some
+  cloud (seen is 13-33% cloudy by Makak), and the clear share of the usable time is seasonal
+  (Dec-Feb ~75-85%, Jun-Jul ~50%), so a fixed ratio would not do. Unsolved steps are 30-60%
+  clear+good by Makak: frames go to `bad` for other reasons too (focus, short exposures, filters).
+  Single years come out smoothed; the averages and the season hold.
 - **Steps without frames** (closed, or not switched on) take the cloud sensor:
   - D50's rts2-meteo logs (`CLOUD` line, the first value after true/false: sky minus ambient),
     synced daily to `zeus:~/meteo` (cron 07:40 from lascaux50, a read-only rrsync key).
@@ -116,13 +124,20 @@ every night), after its last (closed by weather and not reopened without a perso
 a year. Clear+good by month: Dec 16%, Jan 25%, Mar-Jun 46-52%. At the 50% limit P(good) 38%,
 P(g|g) 58%, P(g|b) 26%; in winter P(g|b) 13%, bad series 6.4 nights on average, 28% a week or more.
 
-**D50** (2016-2026, null version): seen 42-50% a year; Dec 26%, Nov/Jan 37%, Mar-Sep 55-62%. At the
+**D50 converted by Makak** (2016-2026): clear / good / cloudy 21-27 / 11-14 / 60-68% a year (2018
+and 2019 lack the sensor for months and look better). It matches Makak where both exist: 2024 23/11/65
+vs Makak 25/11/64, 2025 25/12/64 vs 25/10/64, 2023 21/11/68 vs 18/10/72. Clear+good by month: Dec
+20%, Jan 31%, Nov 30%, Apr-Jun 50-58%, Sep 54%. At the 50% limit P(good) 47%, P(g|g) 65%, P(g|b) 30%;
+winter 28% / 53% / 18%, bad series 5.1 nights on average, 25% a week or more.
+
+**D50 null version** (`--raw`): seen 42-50% a year; Dec 26%, Nov/Jan 37%, Mar-Sep 55-62%. At the
 50% limit (3618 nights) P(good) 52%, P(g|g) 66%, P(g|b) 35%; winter 32% / 55% / 21%, bad series
 4.2 nights on average, 17% a week or more (at 75%: 6.1 nights, 30%). Good series last 2-3 nights,
 about half are single nights. The null version is lenient: "something seen" is not "good".
 
-**Lost usable time** (D50): 40-57% in 2016-2021, mostly whole nights; 35-38% in 2022-23; 17-26% in
-2024-26, a year about 90-160 h whole nights, 46-97 h opened late, 55-84 h closed early, 17-38 h gaps.
+**Lost usable time** (D50, converted): 45-56% in 2016-2021, mostly whole nights; 35-39% in 2022-23;
+17-25% in 2024-26, a year about 75-140 h whole nights, 38-80 h opened late, 46-69 h closed early,
+15-33 h gaps.
 Makak 2024-25: 849 h clear by the sensor while closed, 62% of it whole nights.
 
 **2019** has 23% of D50 frames in `bad` (4-8% in other years), probably an astrometry fault; that
@@ -151,8 +166,6 @@ cp -p <out>/index.html <out>/sky.png ~/public_html/makak/sky/[d50/]
 
 ## Open
 
-- Apply the Makak calibration of the present sensor to all of 2019-07 on (D50's span), for
-  clear / good / cloudy over 7.5 years instead of 4.
 - Weather simulations for the scheduler (`~/tmp/perek-scheduler.md`, "Planning a month with weather
   scenarios"): block bootstrap of real nights, output in slices of any length.
 - SBT (BART archive from 2019) is left out; little to gain.
