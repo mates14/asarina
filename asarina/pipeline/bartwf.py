@@ -5,6 +5,7 @@ cameras with V and I): gather every frame of it - objects, darks, flats, failed 
 old scattered trees into one archive ordered by date (~/bart-omc, an RTS2-style tree).
 
   bartwf.py scan DB ROOT...      header (and data fingerprint) of every FITS of ST-8 shape under ROOTs
+  bartwf.py hot DB               hot pixels of each distinct frame that has none yet
   bartwf.py report DB            what was found: by year, shape, type, filter, duplicates
 
 The headers do not always tell which camera took a frame (several ST-8s, two at once with V and I),
@@ -60,6 +61,7 @@ def walk(root):
                     yield p
 
 
+HOT = os.environ.get('BARTWF_HOT', '0') == '1'   # hot pixels in the scan (slow); else 'hot' later
 NHOT = 300          # the strongest hot pixels kept per frame
 HOT_SIGMA = 8       # their excess over the 5x5 median, in robust sigmas of the frame
 
@@ -100,11 +102,12 @@ def look(path):
             md5 = hashlib.md5(np.ascontiguousarray(data, dtype='<f4').tobytes()).hexdigest()
             # the primary header too when the image is in an extension (tile compression)
             text = (h[0].header.tostring(sep='\n') + '\n' if i else '') + hd.tostring(sep='\n')
-            hot = hot_pixels(data, nx)
+            hot = hot_pixels(data, nx) if HOT else np.zeros(0, '<i4')
             return path, dict(size=st.st_size, mtime=st.st_mtime, hdu=i, nx=nx, ny=ny,
                               bitpix=hd.get('BITPIX'), md5=md5,
                               header=zlib.compress(text.encode('ascii', 'replace')), error=None,
-                              hot=zlib.compress(hot.tobytes()), nhot=len(hot))
+                              hot=zlib.compress(hot.tobytes()) if HOT else None,
+                              nhot=len(hot) if HOT else None)
     except Exception as e:      # unreadable: kept, a failed frame is still a frame
         return path, ('other', None, None, f'{type(e).__name__}: {e}'[:300])
 
@@ -158,9 +161,41 @@ def cmd_report(dbpath):
     print("header keys in a sample of 3000:", ' '.join(f'{k}:{c}' for k, c in keys.most_common(60)))
 
 
+def cmd_hot(dbpath, workers=2):
+    """The hot-pixel signature of one file of each distinct frame (md5) that has none yet."""
+    db = sqlite3.connect(dbpath)
+    todo = [r[0] for r in db.execute(
+        "SELECT min(path) FROM files GROUP BY md5 HAVING max(hot IS NOT NULL) = 0")]
+    print(f'{len(todo)} distinct frames without hot pixels', file=sys.stderr, flush=True)
+    n = 0
+    with ProcessPoolExecutor(workers) as ex:
+        for path, hot in ex.map(_hot_of, todo, chunksize=8):
+            if hot is not None:
+                db.execute("UPDATE files SET hot = ?, nhot = ? WHERE path = ?",
+                           (zlib.compress(hot.tobytes()), len(hot), path))
+            n += 1
+            if n % 1000 == 0:
+                db.commit()
+                print(f'{time.strftime("%F %T")} hot: {n}/{len(todo)}', file=sys.stderr, flush=True)
+    db.commit()
+
+
+def _hot_of(path):
+    from astropy.io import fits
+    warnings.simplefilter('ignore')
+    try:
+        with fits.open(path, memmap=False) as h:
+            hdu = next(x for x in h if x.header.get('NAXIS', 0) == 2)
+            return path, hot_pixels(hdu.data, hdu.header['NAXIS1'])
+    except Exception:
+        return path, None
+
+
 if __name__ == '__main__':
     if len(sys.argv) >= 4 and sys.argv[1] == 'scan':
         cmd_scan(sys.argv[2], sys.argv[3:], int(os.environ.get('BARTWF_WORKERS', '2')))
+    elif len(sys.argv) == 3 and sys.argv[1] == 'hot':
+        cmd_hot(sys.argv[2], int(os.environ.get('BARTWF_WORKERS', '2')))
     elif len(sys.argv) == 3 and sys.argv[1] == 'report':
         cmd_report(sys.argv[2])
     else:
