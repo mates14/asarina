@@ -124,7 +124,7 @@ def _batched_map(ex, fn, items, batch=500):
 
 
 def cmd_scan(dbpath, roots, workers=2):
-    db = sqlite3.connect(dbpath)
+    db = sqlite3.connect(dbpath, timeout=3600)   # a reader may hold it (NFS)
     db.executescript(SCHEMA)
     done = {r[0] for r in db.execute("SELECT path FROM files UNION SELECT path FROM other")}
     for root in roots:
@@ -158,7 +158,7 @@ def header(blob):
 
 def cmd_report(dbpath):
     import collections
-    db = sqlite3.connect(dbpath)
+    db = sqlite3.connect(dbpath, timeout=3600)   # a reader may hold it (NFS)
     n, u = db.execute("SELECT count(*), count(DISTINCT md5) FROM files").fetchone()
     print(f"ST-8 shaped files {n}, distinct data {u}")
     print("other FITS:", db.execute("SELECT count(*), sum(error IS NOT NULL) FROM other").fetchone())
@@ -174,7 +174,7 @@ def cmd_report(dbpath):
 
 def cmd_hot(dbpath, workers=2):
     """The hot-pixel signature of one file of each distinct frame (md5) that has none yet."""
-    db = sqlite3.connect(dbpath)
+    db = sqlite3.connect(dbpath, timeout=3600)   # a reader may hold it (NFS)
     todo = [r[0] for r in db.execute(
         "SELECT min(path) FROM files GROUP BY md5 HAVING max(hot IS NOT NULL) = 0")]
     print(f'{len(todo)} distinct frames without hot pixels', file=sys.stderr, flush=True)
