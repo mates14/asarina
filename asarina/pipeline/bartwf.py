@@ -112,6 +112,17 @@ def look(path):
         return path, ('other', None, None, f'{type(e).__name__}: {e}'[:300])
 
 
+def _batched_map(ex, fn, items, batch=500):
+    """ex.map over an iterator in batches: Executor.map takes all of it first (a whole tree)."""
+    import itertools
+    it = iter(items)
+    while True:
+        chunk = list(itertools.islice(it, batch))
+        if not chunk:
+            return
+        yield from ex.map(fn, chunk, chunksize=8)
+
+
 def cmd_scan(dbpath, roots, workers=2):
     db = sqlite3.connect(dbpath)
     db.executescript(SCHEMA)
@@ -123,7 +134,7 @@ def cmd_scan(dbpath, roots, workers=2):
         todo = (p for p in walk(root) if p not in done)
         n = 0
         with ProcessPoolExecutor(workers) as ex:
-            for path, r in ex.map(look, todo, chunksize=16):
+            for path, r in _batched_map(ex, look, todo):
                 if isinstance(r, dict):
                     db.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                (path, r['size'], r['mtime'], r['hdu'], r['nx'], r['ny'], r['bitpix'],
