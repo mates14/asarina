@@ -123,6 +123,26 @@ def _batched_map(ex, fn, items, batch=500):
         yield from ex.map(fn, chunk, chunksize=8)
 
 
+def dbkey(path):
+    """The path as stored: text, or its raw bytes (BLOB) when the name is not UTF-8 (old Czech
+    names in Latin-2) - SQLite text must be valid UTF-8, the bytes keep the file reachable."""
+    try:
+        path.encode('utf-8')
+        return path
+    except UnicodeEncodeError:
+        return os.fsencode(path)
+
+
+def _store(db, key, r):
+    if isinstance(r, dict):
+        db.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (key, r['size'], r['mtime'], r['hdu'], r['nx'], r['ny'], r['bitpix'],
+                    r['md5'], r['header'], r['error'], time.time(), r['hot'], r['nhot']))
+    else:
+        err = r[3] and r[3].encode('utf-8', 'backslashreplace').decode('utf-8')
+        db.execute("INSERT OR REPLACE INTO other VALUES (?,?,?,?)", (key, r[1], r[2], err))
+
+
 def cmd_scan(dbpath, roots, workers=2):
     db = sqlite3.connect(dbpath, timeout=3600)   # a reader may hold it (NFS)
     db.executescript(SCHEMA)
@@ -131,17 +151,16 @@ def cmd_scan(dbpath, roots, workers=2):
         root = os.path.realpath(root)
         db.execute("INSERT OR REPLACE INTO roots VALUES (?, ?, NULL, NULL)", (root, time.time()))
         db.commit()
-        todo = (p for p in walk(root) if p not in done)
+        todo = (p for p in walk(root) if dbkey(p) not in done)
         n = 0
         with ProcessPoolExecutor(workers) as ex:
             for path, r in _batched_map(ex, look, todo):
-                if isinstance(r, dict):
-                    db.execute("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                               (path, r['size'], r['mtime'], r['hdu'], r['nx'], r['ny'], r['bitpix'],
-                                r['md5'], r['header'], r['error'], time.time(), r['hot'], r['nhot']))
-                else:
-                    db.execute("INSERT OR REPLACE INTO other VALUES (?,?,?,?)", (path,) + r[1:])
-                done.add(path)
+                key = dbkey(path)
+                try:
+                    _store(db, key, r)
+                except Exception as e:     # one bad row must not stop the scan
+                    print(f'{time.strftime("%F %T")} {path!r}: not stored: {e}', file=sys.stderr, flush=True)
+                done.add(key)
                 n += 1
                 if n % 2000 == 0:
                     db.commit()
