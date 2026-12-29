@@ -389,7 +389,7 @@ def cmd_build(dbpath, listpath, dest, execute=False):
             srcs[md5].add(p)
     # 3. one file per frame: the original archive first, uncompressed / losslessly compressed before .gz
     def rank(p):
-        return (not p.startswith(PREFER), p.endswith('.gz'), '/trash/' in p, len(p))
+        return (not p.startswith(PREFER), p.endswith('.gz'), '/trash/' in p, len(p), p)
     plan = []
     for md5, kind in want.items():
         cands = sorted((p for p in srcs[md5] if p in files and os.path.exists(p)), key=rank)
