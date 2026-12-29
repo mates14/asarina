@@ -411,10 +411,14 @@ def cmd_build(dbpath, listpath, dest, execute=False):
     if not execute:
         return
     os.makedirs(dest, exist_ok=True)
-    with open(os.path.join(dest, 'manifest.tsv'), 'a') as man:
+    mpath = os.path.join(dest, 'manifest.tsv')
+    listed = {line.split('\t', 1)[0] for line in open(mpath)} if os.path.exists(mpath) else set()
+    with open(mpath, 'a') as man:
         for n, (md5, kind, src, dst, night, slot, all_src) in enumerate(sorted(plan, key=lambda x: x[3])):
             if os.path.exists(dst):
                 if files.get(dst, (None,))[0] == md5 or os.path.getsize(dst) == os.path.getsize(src):
+                    if os.path.relpath(dst, dest) not in listed:     # copied by a run stopped before its manifest flush
+                        man.write('\t'.join((os.path.relpath(dst, dest), md5, kind, night, slot, src, ' '.join(all_src))) + '\n')
                     continue
                 b, e = dst.split('.', 1) if '.' in os.path.basename(dst) else (dst, '')
                 dst = f'{b}-{md5[:6]}.{e}' if e else f'{b}-{md5[:6]}'
