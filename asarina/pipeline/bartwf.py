@@ -345,7 +345,10 @@ def cmd_build(dbpath, listpath, dest, execute=False):
         md5, nx, ny, blob = files[r]
         if (nx, ny) not in FULL:
             continue
-        want[md5] = 'object'
+        h = _hdr(blob)                       # the list has darks too, at the nominal 16.9999"/px
+        typ = (h.get('IMGTYPE') or h.get('IMAGETYP') or '').lower()
+        rel = '/' + r.lower().split('/bart/', 1)[-1]
+        want[md5] = 'dark' if ('dark' in typ or '/dark' in rel) else 'flat' if ('flat' in typ or '/flat' in rel) else 'object'
         srcs.setdefault(md5, set()).update({p, r})
     # 2. the darks and flats taken within CAL_DAYS of a night with objects, in the archive's
     #    calibration trees and epochs; never of the narrow field (CNF*, NF slots)
