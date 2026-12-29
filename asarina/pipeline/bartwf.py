@@ -7,6 +7,11 @@ old scattered trees into one archive ordered by date (~/bart-omc, an RTS2-style 
   bartwf.py scan DB ROOT...      header (and data fingerprint) of every FITS of ST-8 shape under ROOTs
   bartwf.py hot DB               hot pixels of each distinct frame that has none yet
   bartwf.py report DB            what was found: by year, shape, type, filter, duplicates
+  bartwf.py build DB LIST DEST [--execute]
+                                 the archive: the frames of LIST (path + arcsec/px, e.g. ~/ssz)
+                                 at 15.5-18.5"/px, unbinned, and the darks of their epochs, copied
+                                 to DEST/YYYY/YYYYMMDD/<slot>/{<target>,darks}/, one copy per
+                                 distinct frame; DEST/manifest.tsv lists every source path
 
 The headers do not always tell which camera took a frame (several ST-8s, two at once with V and I),
 so each frame also keeps its hot pixels (the strongest single-pixel excesses over a 5x5 median, in
@@ -221,9 +226,183 @@ def _hot_of(path):
         return path, None
 
 
+SCALE = (15.5, 18.5)        # Meopta 109 mm f/1.7 on the KAF-1600: 9 um / 109 mm = 17.0"/px
+FULL = {(1530, 1020), (1536, 1024)}
+EPOCHS = ('/storage/scrap/md3/bart/old_archive-epochs/',)
+PREFER = ('/storage/scrap/md3/bart/old_archive-epochs/',)   # originals before work copies
+
+
+def _hdr(blob):
+    h = {}
+    for line in zlib.decompress(blob).decode('ascii', 'replace').split('\n'):
+        if len(line) > 9 and line[8] == '=':
+            v = line[10:]
+            v = v.split("'")[1] if v.lstrip().startswith("'") else v.split('/')[0]
+            h[line[:8].strip()] = v.strip()
+    return h
+
+
+def _time(h, path):
+    """UTC datetime of the exposure: JD, CTIME, else the file name (YYYYMMDDhhmmss or YYMMDDhhmmss)."""
+    import datetime as dt
+    import re
+    try:
+        jd = float(h['JD'])
+        if 2440000 < jd < 2470000:
+            return dt.datetime(2000, 1, 1, 12) + dt.timedelta(days=jd - 2451545.0)
+    except (KeyError, ValueError):
+        pass
+    try:
+        t = float(h['CTIME'])
+        if t > 9e8:
+            return dt.datetime.utcfromtimestamp(t)
+    except (KeyError, ValueError):
+        pass
+    b = os.path.basename(path)
+    for rx, y0 in ((r'(20\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)', 0), (r'(?<!\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)', 2000)):
+        m = re.search(rx, b)
+        if m:
+            try:
+                y, mo, d, H, M, S = map(int, m.groups())
+                return dt.datetime(y + y0, mo, d, H, M, S)
+            except ValueError:
+                pass
+    return None
+
+
+def _slot_target(path, h):
+    """The camera slot (C0, C1, C2, ST8, WF ...) and the target from the source path or header."""
+    import re
+    parts = path.split('/')
+    slot = next((x for x in reversed(parts[:-1]) if re.fullmatch(r'C\d+|ST8|WF|NF|CWF\d|CNF\d', x)), None)
+    slot = slot or (h.get('CCD_NAME') or h.get('CAMERA') or 'Cx').replace(' ', '_')
+    target = next((x for x in reversed(parts[:-1]) if re.fullmatch(r'-?\d{3,5}', x)), None)
+    target = target or h.get('TARGET') or 'unknown'
+    return slot, str(target).replace('/', '_')
+
+
+def _scale(h):
+    try:
+        if 'CD1_1' in h:
+            a, b = float(h['CD1_1']), float(h.get('CD1_2', 0))
+            return 3600 * (a * a + b * b) ** 0.5
+        if 'CDELT1' in h:
+            return 3600 * abs(float(h['CDELT1']))
+    except ValueError:
+        pass
+    return None
+
+
+def cmd_build(dbpath, listpath, dest, execute=False):
+    import datetime as dt
+    import shutil
+    db = sqlite3.connect(dbpath, timeout=3600)
+    files = {}
+    for path, md5, nx, ny, blob in db.execute("SELECT path, md5, nx, ny, header FROM files"):
+        if isinstance(path, bytes):
+            path = os.fsdecode(path)
+        files[path] = (md5, nx, ny, blob)
+    # 1. the objects: LIST at the Meopta's scale, by their real files
+    want = {}                      # md5 -> kind
+    srcs = {}                      # md5 -> set of source paths
+    missing = 0
+    for line in open(os.path.expanduser(listpath)):
+        t = line.split()
+        if len(t) < 2:
+            continue
+        try:
+            sc = float(t[-1])
+        except ValueError:
+            continue
+        if not SCALE[0] <= sc <= SCALE[1]:
+            continue
+        p = t[0].split('[')[0]
+        r = os.path.realpath(p)
+        if r not in files:
+            r2 = look(r)[1] if os.path.exists(r) else None
+            if not isinstance(r2, dict):
+                missing += 1
+                continue
+            files[r] = (r2['md5'], r2['nx'], r2['ny'], r2['header'])
+        md5, nx, ny, blob = files[r]
+        if (nx, ny) not in FULL:
+            continue
+        want[md5] = 'object'
+        srcs.setdefault(md5, set()).update({p, r})
+    # 2. the darks of the epochs and camera slots the objects are in, same month +- 1
+    import collections
+    used = collections.defaultdict(set)       # (epoch dir, slot) -> months
+    for p, (md5, nx, ny, blob) in files.items():
+        if md5 in want and p.startswith(EPOCHS):
+            h = _hdr(blob)
+            t = _time(h, p)
+            ep = p[len(EPOCHS[0]):].split('/')
+            ep = '/'.join(ep[:2]) if ep[0] == 'archive' else ep[0]
+            if t:
+                used[ep, _slot_target(p, h)[0]].add(t.year * 12 + t.month)
+    for p, (md5, nx, ny, blob) in files.items():
+        if md5 in want or (nx, ny) not in FULL or not p.startswith(EPOCHS):
+            continue
+        h = _hdr(blob)
+        typ = (h.get('IMGTYPE') or h.get('IMAGETYP') or '').lower()
+        pl = p.lower()
+        if not ('dark' in typ or h.get('ISDARK') in ('1', 'T') or '/dark' in pl):
+            continue
+        ep = p[len(EPOCHS[0]):].split('/')
+        ep = '/'.join(ep[:2]) if ep[0] == 'archive' else ep[0]
+        t = _time(h, p)
+        months = used.get((ep, _slot_target(p, h)[0]))
+        if not months or t is None or not ({t.year * 12 + t.month + d for d in (-1, 0, 1)} & months):
+            continue
+        want[md5] = 'dark'
+        srcs.setdefault(md5, set()).add(p)
+    for p, (md5, *_r) in files.items():       # every copy of a wanted frame, for the manifest
+        if md5 in want:
+            srcs[md5].add(p)
+    # 3. one file per frame: the original archive first, uncompressed / losslessly compressed before .gz
+    def rank(p):
+        return (not p.startswith(PREFER), p.endswith('.gz'), '/trash/' in p, len(p))
+    plan = []
+    for md5, kind in want.items():
+        cands = sorted((p for p in srcs[md5] if p in files and os.path.exists(p)), key=rank)
+        if not cands:
+            continue
+        src = cands[0]
+        h = _hdr(files[src][3])
+        t = _time(h, src)
+        slot, target = _slot_target(src, h)
+        night = (t - dt.timedelta(hours=12)).strftime('%Y%m%d') if t else 'undated'
+        sub = 'darks' if kind == 'dark' else target
+        d = os.path.join(dest, night[:4] if t else 'undated', night, slot, sub)
+        plan.append((md5, kind, src, os.path.join(d, os.path.basename(src)), night, slot, sorted(srcs[md5])))
+    size = sum(os.path.getsize(x[2]) for x in plan)
+    print(f'objects {sum(1 for x in plan if x[1] == "object")}, darks {sum(1 for x in plan if x[1] == "dark")}, '
+          f'{size / 1e9:.1f} GB; list frames not readable {missing}', flush=True)
+    print('by year:', sorted(collections.Counter((x[4][:4], x[1]) for x in plan).items()), flush=True)
+    if not execute:
+        return
+    os.makedirs(dest, exist_ok=True)
+    with open(os.path.join(dest, 'manifest.tsv'), 'a') as man:
+        for n, (md5, kind, src, dst, night, slot, all_src) in enumerate(sorted(plan, key=lambda x: x[3])):
+            if os.path.exists(dst):
+                if files.get(dst, (None,))[0] == md5 or os.path.getsize(dst) == os.path.getsize(src):
+                    continue
+                b, e = dst.split('.', 1) if '.' in os.path.basename(dst) else (dst, '')
+                dst = f'{b}-{md5[:6]}.{e}' if e else f'{b}-{md5[:6]}'
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+            man.write('\t'.join((os.path.relpath(dst, dest), md5, kind, night, slot, src, ' '.join(all_src))) + '\n')
+            if n % 1000 == 0:
+                man.flush()
+                print(f'{time.strftime("%F %T")} copied {n}/{len(plan)}', flush=True)
+    print(f'{time.strftime("%F %T")} done', flush=True)
+
+
 if __name__ == '__main__':
     if len(sys.argv) >= 4 and sys.argv[1] == 'scan':
         cmd_scan(sys.argv[2], sys.argv[3:], int(os.environ.get('BARTWF_WORKERS', '2')))
+    elif len(sys.argv) in (5, 6) and sys.argv[1] == 'build':
+        cmd_build(sys.argv[2], sys.argv[3], os.path.expanduser(sys.argv[4]), sys.argv[5:] == ['--execute'])
     elif len(sys.argv) == 3 and sys.argv[1] == 'hot':
         cmd_hot(sys.argv[2], int(os.environ.get('BARTWF_WORKERS', '2')))
     elif len(sys.argv) == 3 and sys.argv[1] == 'report':
