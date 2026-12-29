@@ -305,6 +305,7 @@ def _namekey(path):
 
 
 def cmd_build(dbpath, listpath, dest, execute=False):
+    import collections
     import datetime as dt
     import shutil
     db = sqlite3.connect(dbpath, timeout=3600)
