@@ -9,8 +9,9 @@ old scattered trees into one archive ordered by date (~/bart-omc, an RTS2-style 
   bartwf.py report DB            what was found: by year, shape, type, filter, duplicates
   bartwf.py build DB LIST DEST [--execute]
                                  the archive: the frames of LIST (path + arcsec/px, e.g. ~/ssz)
-                                 at 15.5-18.5"/px, unbinned, and the darks of their epochs, copied
-                                 to DEST/YYYY/YYYYMMDD/<slot>/{<target>,darks}/, one copy per
+                                 at 15.5-18.5"/px, unbinned; the unsolved frames beside them; the
+                                 darks and flats within 15 days (not of the narrow field); copied
+                                 to DEST/YYYY/YYYYMMDD/<slot>/{<target>,darks,flats}/, one copy per
                                  distinct frame; DEST/manifest.tsv lists every source path
 
 The headers do not always tell which camera took a frame (several ST-8s, two at once with V and I),
@@ -229,6 +230,8 @@ def _hot_of(path):
 SCALE = (15.5, 18.5)        # Meopta 109 mm f/1.7 on the KAF-1600: 9 um / 109 mm = 17.0"/px
 FULL = {(1530, 1020), (1536, 1024)}
 EPOCHS = ('/storage/scrap/md3/bart/old_archive-epochs/',)
+CAL_ROOTS = EPOCHS + ('/storage/scrap/md3/bart/darks/', '/storage/scrap/md3/bart/flats/')
+CAL_DAYS = 15
 PREFER = ('/storage/scrap/md3/bart/old_archive-epochs/',)   # originals before work copies
 
 
@@ -293,6 +296,14 @@ def _scale(h):
     return None
 
 
+def _namekey(path):
+    import re
+    stem = re.sub(r'(-RA)?(\.fitz?|\.fits?\.gz|\.fz|\.fits\.fz)$', '', os.path.basename(path))
+    stem = re.sub(r'-000$', '', stem)
+    slot = next((x for x in reversed(path.split('/')[:-1]) if re.fullmatch(r'C\d+|ST8|WF', x)), '')
+    return stem, slot
+
+
 def cmd_build(dbpath, listpath, dest, execute=False):
     import datetime as dt
     import shutil
@@ -302,6 +313,10 @@ def cmd_build(dbpath, listpath, dest, execute=False):
         if isinstance(path, bytes):
             path = os.fsdecode(path)
         files[path] = (md5, nx, ny, blob)
+    byname = {}
+    for p in sorted(files, key=lambda x: (not x.startswith(PREFER), x)):
+        if files[p][1:3] in FULL:
+            byname.setdefault(_namekey(p), p)
     # 1. the objects: LIST at the Meopta's scale, by their real files
     want = {}                      # md5 -> kind
     srcs = {}                      # md5 -> set of source paths
@@ -318,6 +333,8 @@ def cmd_build(dbpath, listpath, dest, execute=False):
             continue
         p = t[0].split('[')[0]
         r = os.path.realpath(p)
+        if r not in files and not os.path.exists(r):
+            r = byname.get(_namekey(p), r)       # the same frame (name and camera slot) elsewhere
         if r not in files:
             r2 = look(r)[1] if os.path.exists(r) else None
             if not isinstance(r2, dict):
@@ -329,32 +346,39 @@ def cmd_build(dbpath, listpath, dest, execute=False):
             continue
         want[md5] = 'object'
         srcs.setdefault(md5, set()).update({p, r})
-    # 2. the darks of the epochs and camera slots the objects are in, same month +- 1
-    import collections
-    used = collections.defaultdict(set)       # (epoch dir, slot) -> months
+    # 2. the darks and flats taken within CAL_DAYS of a night with objects, in the archive's
+    #    calibration trees and epochs; never of the narrow field (CNF*, NF slots)
+    nights = set()
+    objdirs = {os.path.dirname(p) for p, v in files.items() if want.get(v[0]) == 'object' and p.startswith(CAL_ROOTS)}
     for p, (md5, nx, ny, blob) in files.items():
-        if md5 in want and p.startswith(EPOCHS):
-            h = _hdr(blob)
-            t = _time(h, p)
-            ep = p[len(EPOCHS[0]):].split('/')
-            ep = '/'.join(ep[:2]) if ep[0] == 'archive' else ep[0]
+        if want.get(md5) == 'object':
+            t = _time(_hdr(blob), p)
             if t:
-                used[ep, _slot_target(p, h)[0]].add(t.year * 12 + t.month)
+                nights.add((t - dt.timedelta(hours=12)).toordinal())
     for p, (md5, nx, ny, blob) in files.items():
-        if md5 in want or (nx, ny) not in FULL or not p.startswith(EPOCHS):
+        if md5 in want or (nx, ny) not in FULL or not p.startswith(CAL_ROOTS):
             continue
         h = _hdr(blob)
         typ = (h.get('IMGTYPE') or h.get('IMAGETYP') or '').lower()
-        pl = p.lower()
-        if not ('dark' in typ or h.get('ISDARK') in ('1', 'T') or '/dark' in pl):
+        rel = p.lower().split('/bart/', 1)[-1]
+        if 'dark' in typ or '/dark' in '/' + rel:
+            kind = 'dark'
+        elif 'flat' in typ or '/flat' in '/' + rel:
+            kind = 'flat'
+        elif os.path.dirname(p) in objdirs and not typ.startswith(('dark', 'flat', 'bias', 'zero')):
+            kind = 'failed'                       # beside solved frames of the list, not solved itself
+        else:
             continue
-        ep = p[len(EPOCHS[0]):].split('/')
-        ep = '/'.join(ep[:2]) if ep[0] == 'archive' else ep[0]
+        slot = _slot_target(p, h)[0]
+        if slot.startswith(('CNF', 'NF')) or '/nf/' in '/' + rel or '/cnf' in '/' + rel:
+            continue
         t = _time(h, p)
-        months = used.get((ep, _slot_target(p, h)[0]))
-        if not months or t is None or not ({t.year * 12 + t.month + d for d in (-1, 0, 1)} & months):
+        if t is None:
             continue
-        want[md5] = 'dark'
+        n = (t - dt.timedelta(hours=12)).toordinal()
+        if not any(n + d in nights for d in range(-CAL_DAYS, CAL_DAYS + 1)):
+            continue
+        want[md5] = kind
         srcs.setdefault(md5, set()).add(p)
     for p, (md5, *_r) in files.items():       # every copy of a wanted frame, for the manifest
         if md5 in want:
@@ -372,11 +396,12 @@ def cmd_build(dbpath, listpath, dest, execute=False):
         t = _time(h, src)
         slot, target = _slot_target(src, h)
         night = (t - dt.timedelta(hours=12)).strftime('%Y%m%d') if t else 'undated'
-        sub = 'darks' if kind == 'dark' else target
+        sub = {'dark': 'darks', 'flat': 'flats'}.get(kind, target)    # failed frames stay with their target
         d = os.path.join(dest, night[:4] if t else 'undated', night, slot, sub)
         plan.append((md5, kind, src, os.path.join(d, os.path.basename(src)), night, slot, sorted(srcs[md5])))
     size = sum(os.path.getsize(x[2]) for x in plan)
     print(f'objects {sum(1 for x in plan if x[1] == "object")}, darks {sum(1 for x in plan if x[1] == "dark")}, '
+          f'flats {sum(1 for x in plan if x[1] == "flat")}, failed {sum(1 for x in plan if x[1] == "failed")}, '
           f'{size / 1e9:.1f} GB; list frames not readable {missing}', flush=True)
     print('by year:', sorted(collections.Counter((x[4][:4], x[1]) for x in plan).items()), flush=True)
     if not execute:
