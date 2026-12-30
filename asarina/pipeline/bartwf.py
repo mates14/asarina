@@ -7,6 +7,10 @@ old scattered trees into one archive ordered by date (~/bart-omc, an RTS2-style 
   bartwf.py scan DB ROOT...      header (and data fingerprint) of every FITS of ST-8 shape under ROOTs
   bartwf.py hot DB               hot pixels of each distinct frame that has none yet
   bartwf.py report DB            what was found: by year, shape, type, filter, duplicates
+  bartwf.py undark DEST          for every frame RTS1 dark-subtracted (DEST/engine-calibrated.tsv, DARK only):
+                                 is the dark it names still there, and is it the one subtracted?
+                                 DEST/undark.tsv: the dark's hot pixels left in the frame (0 when it
+                                 is), in frame + dark (1), pixels clipped at 0; raw = frame + dark
   bartwf.py build DB LIST DEST [--execute]
                                  the archive: the frames of LIST (path + arcsec/px, e.g. ~/ssz)
                                  at 15.5-18.5"/px, unbinned; the unsolved frames beside them; the
@@ -431,9 +435,123 @@ def cmd_build(dbpath, listpath, dest, execute=False):
     print(f'{time.strftime("%F %T")} done', flush=True)
 
 
+BART = '/storage/scrap/md3/bart'
+UNDARK_OK = 0.1          # |hot pixels of the dark left in the frame| below this: the dark used
+
+
+def engine_ref(ref):
+    """The archive copy of a path the RTS1 engine wrote in DARK / FLAT ('!/darks/...', '/images/...')."""
+    ref = ref.strip().lstrip('!')
+    c = []
+    if ref.startswith('/darks/'):
+        c += [BART + ref, BART + '/old_archive-epochs/archive' + ref[6:]]
+    if ref.startswith('/images/'):
+        r = ref[8:]
+        c += [BART + '/old_archive-epochs/' + r, BART + '/old_archive-epochs/archive/' + r,
+              BART + '/old_archive-epochs/archive/000/' + r]
+    if ref.startswith('/flats/'):
+        c += [BART + ref]
+    for x in c:
+        for e in ('', '.gz'):
+            if os.path.exists(x + e):
+                return x + e
+    return None
+
+
+def _image(path):
+    import numpy as np
+    from astropy.io import fits
+    warnings.simplefilter('ignore')
+    with fits.open(path) as h:
+        hdu = next(u for u in h if u.header.get('NAXIS') == 2)
+        return hdu.data.astype(np.float64)
+
+
+def _local_excess(a, idx, r=2):
+    """a at the flat indices idx minus the median of its (2r+1)^2 neighbourhood."""
+    import numpy as np
+    ny, nx = a.shape
+    y, x = np.divmod(idx, nx)
+    out = np.empty(len(idx))
+    for k, (yy, xx) in enumerate(zip(y, x)):
+        w = a[max(0, yy - r):yy + r + 1, max(0, xx - r):xx + r + 1]
+        out[k] = a[yy, xx] - np.median(w)
+    return out
+
+
+_dark_cache = {}
+
+
+def _dark_hot(dpath):
+    import numpy as np
+    from scipy.ndimage import median_filter
+    if dpath not in _dark_cache:
+        d = _image(dpath)
+        dx = d - median_filter(d, 5)
+        s = 1.4826 * np.median(np.abs(dx - np.median(dx)))
+        hot = np.argsort(dx.ravel())[-200:]
+        hot = hot[dx.ravel()[hot] > 8 * s]
+        _dark_cache.clear()
+        _dark_cache[dpath] = (d, hot, dx.ravel()[hot])
+    return _dark_cache[dpath]
+
+
+def _undark_one(args):
+    import numpy as np
+    path, dest, dref = args
+    dpath = engine_ref(dref)
+    if not dpath:
+        return path, dref, '-', 'notfound', '', '', ''
+    try:
+        f = _image(os.path.join(dest, path))
+        d, hot, e_d = _dark_hot(dpath)
+    except Exception as e:
+        return path, dref, dpath, 'unreadable', '', '', f'{type(e).__name__}'[:40]
+    if d.shape != f.shape:
+        return path, dref, dpath, 'shape', '', '', ''
+    if len(hot) < 20:
+        return path, dref, dpath, 'nohot', '', '', ''
+    left = float(np.median(_local_excess(f, hot) / e_d))
+    back = float(np.median(_local_excess(f + d, hot) / e_d))
+    clip = float(np.mean(f <= 0))
+    status = 'ok' if abs(left) < UNDARK_OK and abs(back - 1) < UNDARK_OK else 'mismatch'
+    return path, dref, dpath, status, f'{left:+.3f}', f'{back:.3f}', f'{clip:.5f}'
+
+
+def cmd_undark(dest, workers=2):
+    from concurrent.futures import ProcessPoolExecutor
+    out = os.path.join(dest, 'undark.tsv')
+    done = set()
+    if os.path.exists(out):
+        done = {line.split('\t', 1)[0] for line in open(out) if not line.startswith('#')}
+    todo = []
+    for line in open(os.path.join(dest, 'engine-calibrated.tsv')):
+        if line.startswith('#'):
+            continue
+        path, kind, dref, fref = line.rstrip('\n').split('\t')
+        if kind in ('object', 'failed') and dref != '-' and fref == '-' and path not in done:
+            todo.append((path, dest, dref))
+    todo.sort(key=lambda t: t[2])           # one dark after another: its hot pixels are computed once
+    print(f'{time.strftime("%F %T")} undark: {len(todo)} frames to check, {len(done)} done before', flush=True)
+    new = not os.path.exists(out)
+    with open(out, 'a') as o, ProcessPoolExecutor(workers) as ex:
+        if new:
+            o.write('# path\tDARK\tdark file\tstatus\thot pixels of the dark left in the frame (0 = that dark was '
+                    'subtracted)\tin frame + dark (1)\tfraction of pixels <= 0 (clipped)\n')
+        order = todo                        # chunks of 50 in dark order: a worker mostly keeps its dark
+        for n, r in enumerate(ex.map(_undark_one, order, chunksize=50)):
+            o.write('\t'.join(map(str, r)) + '\n')
+            if n % 1000 == 0:
+                o.flush()
+                print(f'{time.strftime("%F %T")} undark: {n}/{len(order)}', flush=True)
+    print(f'{time.strftime("%F %T")} undark: done', flush=True)
+
+
 if __name__ == '__main__':
     if len(sys.argv) >= 4 and sys.argv[1] == 'scan':
         cmd_scan(sys.argv[2], sys.argv[3:], int(os.environ.get('BARTWF_WORKERS', '2')))
+    elif len(sys.argv) == 3 and sys.argv[1] == 'undark':
+        cmd_undark(os.path.expanduser(sys.argv[2]))
     elif len(sys.argv) in (5, 6) and sys.argv[1] == 'build':
         cmd_build(sys.argv[2], sys.argv[3], os.path.expanduser(sys.argv[4]), sys.argv[5:] == ['--execute'])
     elif len(sys.argv) == 3 and sys.argv[1] == 'hot':
