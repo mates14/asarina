@@ -245,12 +245,18 @@ PREFER = ('/storage/scrap/md3/bart/old_archive-epochs/',)   # originals before w
 
 
 def _hdr(blob):
+    """Header text (zlib) -> {keyword: value string}; HIERARCH keywords under their own name."""
     h = {}
     for line in zlib.decompress(blob).decode('ascii', 'replace').split('\n'):
-        if len(line) > 9 and line[8] == '=':
-            v = line[10:]
-            v = v.split("'")[1] if v.lstrip().startswith("'") else v.split('/')[0]
-            h[line[:8].strip()] = v.strip()
+        if line.startswith('HIERARCH ') and '=' in line:
+            k, v = line[9:].split('=', 1)
+            k = k.strip()
+        elif len(line) > 9 and line[8] == '=':
+            k, v = line[:8].strip(), line[10:]
+        else:
+            continue
+        v = v.split("'")[1] if v.lstrip().startswith("'") and v.count("'") >= 2 else v.split('/')[0]
+        h.setdefault(k, v.strip())
     return h
 
 
