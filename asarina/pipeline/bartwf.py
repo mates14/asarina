@@ -201,11 +201,16 @@ def cmd_report(dbpath):
     print("header keys in a sample of 3000:", ' '.join(f'{k}:{c}' for k, c in keys.most_common(60)))
 
 
-def cmd_hot(dbpath, workers=2):
-    """The hot-pixel signature of one file of each distinct frame (md5) that has none yet."""
+def cmd_hot(dbpath, workers=2, prefixes=()):
+    """The hot-pixel signature of one file of each distinct frame (md5) that has none yet
+    (only of frames with a copy under one of prefixes, when given)."""
     db = sqlite3.connect(dbpath, timeout=3600)   # a reader may hold it (NFS)
-    todo = [r[0] for r in db.execute(
-        "SELECT min(path) FROM files GROUP BY md5 HAVING max(hot IS NOT NULL) = 0")]
+    rows = db.execute("SELECT min(path), md5 FROM files GROUP BY md5 HAVING max(hot IS NOT NULL) = 0").fetchall()
+    if prefixes:
+        keep = {r[0] for r in db.execute("SELECT DISTINCT md5 FROM files WHERE "
+                                         + " OR ".join("path LIKE ?" for _ in prefixes), [x + '%' for x in prefixes])}
+        rows = [r for r in rows if r[1] in keep]
+    todo = [r[0] for r in rows]
     print(f'{len(todo)} distinct frames without hot pixels', file=sys.stderr, flush=True)
     n = 0
     with ProcessPoolExecutor(workers) as ex:
@@ -515,7 +520,42 @@ def _undark_one(args):
     back = float(np.median(_local_excess(f + d, hot) / e_d))
     clip = float(np.mean(f <= 0))
     status = 'ok' if abs(left) < UNDARK_OK and abs(back - 1) < UNDARK_OK else 'mismatch'
-    return path, dref, dpath, status, f'{left:+.3f}', f'{back:.3f}', f'{clip:.5f}'
+    return path, dref, dpath, status, f'{left:+.3f}', f'{back:.3f}', f'{clip:.5f}', undark_class(status, left)
+
+
+UNDARK_CLASSES = {
+    'A': 'the dark named was subtracted: raw = frame + dark',
+    'B': 'subtracted with a warmer dark (its hot pixels left negative): raw = frame + dark, then a better dark',
+    'C': 'DARK written but not subtracted (its hot pixels at full strength): the frame is raw',
+    'D': 'ambiguous (left 0.1-0.8 or above 1.2): not used for now',
+    'X': 'dark not found / unreadable / no hot pixels: not used'}
+
+
+def undark_class(status, left):
+    if status == 'ok':
+        return 'A'
+    if status != 'mismatch' or left is None:
+        return 'X'
+    if left <= -UNDARK_OK:
+        return 'B'
+    if 0.8 <= left <= 1.2:
+        return 'C'
+    return 'D'
+
+
+def raw_image(dest, path, undark=None):
+    """The raw data of an archived frame (numpy), undoing an RTS1 dark subtraction (class A, B);
+    None for a frame that cannot be made raw (D, X).  undark: {path: row} of undark.tsv.
+    Flat-divided frames (engine-calibrated.tsv with FLAT) are the caller's to leave out."""
+    if undark is None or path not in undark:
+        return _image(os.path.join(dest, path))
+    r = undark[path]
+    c = r[7] if len(r) > 7 else undark_class(r[3], float(r[4]) if r[4] else None)
+    if c in ('A', 'B'):
+        return _image(os.path.join(dest, path)) + _image(r[2])
+    if c == 'C':
+        return _image(os.path.join(dest, path))
+    return None
 
 
 def cmd_undark(dest, workers=2):
@@ -537,7 +577,8 @@ def cmd_undark(dest, workers=2):
     with open(out, 'a') as o, ProcessPoolExecutor(workers) as ex:
         if new:
             o.write('# path\tDARK\tdark file\tstatus\thot pixels of the dark left in the frame (0 = that dark was '
-                    'subtracted)\tin frame + dark (1)\tfraction of pixels <= 0 (clipped)\n')
+                    'subtracted)\tin frame + dark (1)\tfraction of pixels <= 0 (incl. 6 zero edge columns of the 1536 format)\tclass\n')
+            o.write(''.join(f'# class {k}: {v}\n' for k, v in UNDARK_CLASSES.items()))
         order = todo                        # chunks of 50 in dark order: a worker mostly keeps its dark
         for n, r in enumerate(ex.map(_undark_one, order, chunksize=50)):
             o.write('\t'.join(map(str, r)) + '\n')
@@ -554,8 +595,8 @@ if __name__ == '__main__':
         cmd_undark(os.path.expanduser(sys.argv[2]))
     elif len(sys.argv) in (5, 6) and sys.argv[1] == 'build':
         cmd_build(sys.argv[2], sys.argv[3], os.path.expanduser(sys.argv[4]), sys.argv[5:] == ['--execute'])
-    elif len(sys.argv) == 3 and sys.argv[1] == 'hot':
-        cmd_hot(sys.argv[2], int(os.environ.get('BARTWF_WORKERS', '2')))
+    elif len(sys.argv) >= 3 and sys.argv[1] == 'hot':
+        cmd_hot(sys.argv[2], int(os.environ.get('BARTWF_WORKERS', '2')), tuple(sys.argv[3:]))
     elif len(sys.argv) == 3 and sys.argv[1] == 'report':
         cmd_report(sys.argv[2])
     else:
