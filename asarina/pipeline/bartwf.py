@@ -922,7 +922,7 @@ def cmd_darkfor(dest, workers=2):
     for line in open(os.path.join(dest, 'manifest.tsv')):
         dst, md5, kind, night, slot = line.split('\t')[:5]
         c = cam.get((night, slot))
-        if c in ('ST8-A', 'ST8-B') and kind in ('object', 'failed'):
+        if c in ('ST8-A', 'ST8-B') and kind in ('object', 'failed') and night[:8].isdigit():
             e = eng.get(dst)
             if e and e[3] != '-':
                 continue                                   # flat-divided
