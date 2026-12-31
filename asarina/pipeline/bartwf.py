@@ -717,7 +717,9 @@ def _cams(dest):
 
 
 def _frame_info(args):
+    """(exposure, zero-column window, shape, ccd temp, hot pixels of a dark or None)."""
     dest, dst, kind, tabs = args
+    import numpy as np
     from astropy.io import fits
     warnings.simplefilter('ignore')
     try:
@@ -728,7 +730,8 @@ def _frame_info(args):
         return dst, None
     if a is None:
         return dst, None
-    return dst, (exposure(hd), window(a), a.shape, hd.get('CAMD_CCD'))
+    hot = hot_pixels(np.nan_to_num(a, nan=float(np.nanmedian(a))), a.shape[1]) if kind == 'dark' else None
+    return dst, (exposure(hd), window(a), a.shape, hd.get('CAMD_CCD'), hot)
 
 
 def _combine(stack):
@@ -741,6 +744,38 @@ def _combine(stack):
     ok = np.abs(st - med) <= 3 * np.maximum(mad, 1)
     with np.errstate(invalid='ignore'):
         return np.where(ok.sum(0) > 0, np.nansum(np.where(ok, st, 0), 0) / ok.sum(0), med)
+
+
+def _hot_shift(hot, core, nx):
+    """The shift (dy, dx) that puts most of the hot pixels (1536-stride indices) on the core set."""
+    import numpy as np
+    y, x = np.divmod(np.asarray(hot, np.int64), 1536)
+    best = (0, (0, 0))
+    for dy in range(-3, 4):
+        for dx in range(-40, 41):
+            n = len(set(((y + dy) * 1536 + x + dx).tolist()) & core)
+            if n > best[0]:
+                best = (n, (dy, dx))
+    return best
+
+
+def _combine_one(args):
+    import numpy as np
+    from astropy.io import fits
+    dest, rel, key, ds, temps, tabs = args
+    c, n, e, w, shape = key
+    m = _combine([raw_image(dest, d, tabs['undark'], tabs['foreign']) for d in ds]).astype(np.float32)
+    os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
+    h = fits.Header()
+    h['CAMERA'] = c; h['NIGHT'] = n; h['EXPTIME'] = e; h['WINDOW'] = (w, 'frame shift dy,dx of the hot pixels')
+    h['NCOMBINE'] = len(ds)
+    if temps:
+        h['CCD_TEMP'] = round(sum(temps) / len(temps), 1)
+    h['COMBINE'] = 'median' if len(ds) < 5 else 'mean, 3 sigma (MAD) clipped'
+    for i, d in enumerate(ds[:99]):
+        h[f'IMCMB{i + 1:03d}'] = os.path.basename(d)
+    fits.PrimaryHDU(m, h).writeto(os.path.join(dest, rel), overwrite=True)
+    return rel, f'{float(np.nanmedian(m)):.0f}', h.get('CCD_TEMP', '-')
 
 
 def cmd_masterdarks(dest, workers=2, minn=3):
@@ -774,34 +809,51 @@ def cmd_masterdarks(dest, workers=2, minn=3):
             info[dst] = r
             if k % 5000 == 0:
                 print(f'{time.strftime("%F %T")} masterdarks: read {k}/{len(allf)}', flush=True)
+    # the readout window as the frame shift of the hot pixels: darks against their camera's core,
+    # objects from shifts.tsv (the zero edge columns are no key: they come and go, clipping makes more)
+    cnt = collections.defaultdict(collections.Counter); nd = collections.Counter()
+    for d, c, n in darks:
+        r = info.get(d)
+        if r and r[4] is not None and r[2][1] == 1536:
+            cnt[c].update(r[4].tolist()); nd[c] += 1
+    core = {c: {x for x, k in cnt[c].items() if k >= 0.3 * nd[c]} for c in cnt}
+    dshift = {}
+    for d, c, n in darks:
+        r = info.get(d)
+        if r and r[4] is not None and c in core:
+            hot = r[4] if r[2][1] == 1536 else [(i // 1536 + 1) * 1536 + i % 1536 + 1 for i in r[4].tolist()]
+            k, sh = _hot_shift(hot, core[c], r[2][1])
+            if r[2][1] == 1530:
+                sh = (sh[0] + 1, sh[1] + 1)               # back to the frame's own coordinates
+            dshift[d] = f'{sh[0]},{sh[1]}' if k >= 10 else '?'
+    oshift = {}
+    if os.path.exists(os.path.join(dest, 'shifts.tsv')):
+        for line in open(os.path.join(dest, 'shifts.tsv')):
+            if not line.startswith('#'):
+                t = line.split('\t')
+                oshift[t[0]] = t[2] if t[2] != '-' else '0,0'
     groups = collections.defaultdict(list)
     for d, c, n in darks:
         r = info.get(d)
-        if r and r[0]:
-            groups[(c, n, r[0], r[1], r[2])].append(d)
+        if r and r[0] and dshift.get(d, '?') != '?':
+            groups[(c, n, r[0], dshift[d], r[2])].append(d)
     os.makedirs(os.path.join(dest, 'calib', 'darks'), exist_ok=True)
+    jobs = []
+    for key, ds in sorted(groups.items()):
+        if len(ds) < minn:
+            continue
+        c, n, e, w, shape = key
+        temps = [float(info[d][3]) for d in ds if info[d][3] is not None]
+        rel = os.path.join('calib', 'darks', c, n, f'dark-{e:g}s-{w.replace(",", "_")}.fits')
+        jobs.append((dest, rel, key, ds, temps, tabs))
     masters = []
-    with open(os.path.join(dest, 'calib', 'darks.tsv'), 'w') as tab:
-        tab.write('# master dark\tcamera\tnight\texposure [s]\twindow\tframes combined\tmedian [ADU]\tccd temp (mean, if known)\n')
-        for (c, n, e, w, shape), ds in sorted(groups.items()):
-            if len(ds) < minn:
-                continue
-            stack = [raw_image(dest, d, tabs['undark'], tabs['foreign']) for d in ds]
-            m = _combine(stack).astype(np.float32)
-            temps = [float(info[d][3]) for d in ds if info[d][3] is not None]
-            rel = os.path.join('calib', 'darks', c, n, f'dark-{e:g}s-{w}.fits')
-            os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
-            h = fits.Header()
-            h['CAMERA'] = c; h['NIGHT'] = n; h['EXPTIME'] = e; h['WINDOW'] = w; h['NCOMBINE'] = len(ds)
-            if temps:
-                h['CCD_TEMP'] = round(sum(temps) / len(temps), 1)
-            h['COMBINE'] = 'median' if len(ds) < 5 else 'mean, 3 sigma (MAD) clipped'
-            for i, d in enumerate(ds[:99]):
-                h[f'IMCMB{i + 1:03d}'] = os.path.basename(d)
-            fits.PrimaryHDU(m, h).writeto(os.path.join(dest, rel), overwrite=True)
+    with open(os.path.join(dest, 'calib', 'darks.tsv'), 'w') as tab, ProcessPoolExecutor(workers) as ex:
+        tab.write('# master dark\tcamera\tnight\texposure [s]\twindow (frame shift dy,dx)\tframes combined\tmedian [ADU]\tccd temp (mean, if known)\n')
+        for j, (rel, med, temp) in zip(jobs, ex.map(_combine_one, jobs)):
+            c, n, e, w, shape = j[2]
             masters.append((rel, c, n, e, w, shape))
-            tab.write('\t'.join(map(str, (rel, c, n, e, w, len(ds), f'{float(np.nanmedian(m)):.0f}',
-                                           h.get('CCD_TEMP', '-')))) + '\n')
+            tab.write('\t'.join(map(str, (rel, c, n, e, w, len(j[3]), med, temp))) + '\n')
+            tab.flush()
     print(f'{time.strftime("%F %T")} masterdarks: {len(masters)} master darks', flush=True)
     day = lambda n: dt.date(int(n[:4]), int(n[4:6]), int(n[6:8])).toordinal() if n[:8].isdigit() else None
     by = collections.defaultdict(list)
@@ -818,7 +870,7 @@ def cmd_masterdarks(dest, workers=2, minn=3):
             if not r or not r[0]:
                 stat['no info'] += 1
                 continue
-            e, w, shape = r[0], r[1], r[2]
+            e, w, shape = r[0], oshift.get(d, '0,0'), r[2]
             nd = day(n)
             cands = by.get((c, e, w, shape))
             if cands and nd is not None:
