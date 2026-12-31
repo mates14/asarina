@@ -18,7 +18,7 @@ old scattered trees into one archive ordered by date (~/bart-omc, an RTS2-style 
   bartwf.py darkfor DEST         the dark of every raw object (DEST/calib/darkfor.tsv): a master of
                                  the same exposure within DARK_NEAR nights, else one of another
                                  exposure scaled with a bias (DEST/calib/bias.tsv: camera A's 1 s
-                                 masters, camera B's 2 D60 - D120), else the nearest of the same
+                                 masters, else two exposures of one night), else the nearest of the same
                                  exposure; objects of a shifted readout window get a shifted master
   bartwf.py build DB LIST DEST [--execute]
                                  the archive: the frames of LIST (path + arcsec/px, e.g. ~/ssz)
@@ -945,14 +945,18 @@ def cmd_darkfor(dest, workers=2):
     for rel, c, n, e in masters:
         pairs[(c, n, shape[rel])][e] = rel
     for (c, n, shp), d in sorted(pairs.items()):
-        if 60.0 in d and 120.0 in d and not any(b[1] == c and b[2] == n and b[3] == shp for b in biases):
-            b = 2 * _image(os.path.join(dest, d[60.0])) - _image(os.path.join(dest, d[120.0]))
-            rel = os.path.join('calib', 'bias', c, f'{n}-bias-{shp[1]}.fits')
-            os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
-            h = fits.Header(); h['CAMERA'] = c; h['NIGHT'] = n; h['BIASFROM'] = '2 D60 - D120'
-            h['D60'] = os.path.basename(d[60.0]); h['D120'] = os.path.basename(d[120.0])
-            fits.PrimaryHDU(b.astype(np.float32), h).writeto(os.path.join(dest, rel), overwrite=True)
-            biases.append((rel, c, n, shp, '2 D60 - D120'))
+        ts = sorted(t for t in d if t > 1.0)
+        if len(ts) < 2 or any(b[1] == c and b[2] == n and b[3] == shp for b in biases):
+            continue
+        t1, t2 = ts[0], ts[-1]                             # SBIG: no processing, dark = bias + current t
+        b = (t2 * _image(os.path.join(dest, d[t1])) - t1 * _image(os.path.join(dest, d[t2]))) / (t2 - t1)
+        rel = os.path.join('calib', 'bias', c, f'{n}-bias-{shp[1]}.fits')
+        os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
+        h = fits.Header(); h['CAMERA'] = c; h['NIGHT'] = n
+        h['BIASFROM'] = f'({t2:g} D{t1:g} - {t1:g} D{t2:g}) / {t2 - t1:g}'
+        h['DARK1'] = os.path.basename(d[t1]); h['DARK2'] = os.path.basename(d[t2])
+        fits.PrimaryHDU(b.astype(np.float32), h).writeto(os.path.join(dest, rel), overwrite=True)
+        biases.append((rel, c, n, shp, h['BIASFROM']))
     with open(os.path.join(dest, 'calib', 'bias.tsv'), 'w') as tab:
         tab.write('# bias\tcamera\tnight\tshape\tfrom\tmedian [ADU]\n')
         for rel, c, n, shp, how in biases:
