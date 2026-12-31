@@ -886,13 +886,22 @@ def shifted(a, dy, dx):
     return out
 
 
+def fits_header(path):
+    from astropy.io import fits
+    return fits.getheader(path)
+
+
 def dark_for(dest, row):
     """The dark (numpy float32) of a raw object from its darkfor.tsv row (as split by tabs)."""
     import numpy as np
     obj, cam, e, sh, rel, away, de, bias = row[:8]
     m = _image(os.path.join(dest, rel)).astype(np.float32)
     if float(de) != float(e):
+        # the bias pattern, its level set to this master's level less the median current
+        # (the level drifts from dark to dark: camera B's 120 s darks are not above its 20 s ones)
         b = _image(os.path.join(dest, bias)).astype(np.float32)
+        q = float(fits_header(os.path.join(dest, bias)).get('MEDCURR', 0.0))
+        b = b - np.nanmedian(b) + (np.nanmedian(m) - q * float(de))
         m = b + (m - b) * (float(e) / float(de))
     dy, dx = map(int, sh.split(','))
     return shifted(m, dy, dx) if (dy, dx) != (0, 0) else m
@@ -955,12 +964,15 @@ def cmd_darkfor(dest, workers=2):
         h = fits.Header(); h['CAMERA'] = c; h['NIGHT'] = n
         h['BIASFROM'] = f'({t2:g} D{t1:g} - {t1:g} D{t2:g}) / {t2 - t1:g}'
         h['DARK1'] = os.path.basename(d[t1]); h['DARK2'] = os.path.basename(d[t2])
+        q = (float(np.nanmedian(_image(os.path.join(dest, d[t2])))) - float(np.nanmedian(_image(os.path.join(dest, d[t1]))))) / (t2 - t1)
+        h['MEDCURR'] = (round(max(q, 0.0), 4), 'ADU/s, median dark current (0 if the pair says < 0)')
         fits.PrimaryHDU(b.astype(np.float32), h).writeto(os.path.join(dest, rel), overwrite=True)
         biases.append((rel, c, n, shp, h['BIASFROM']))
     with open(os.path.join(dest, 'calib', 'bias.tsv'), 'w') as tab:
-        tab.write('# bias\tcamera\tnight\tshape\tfrom\tmedian [ADU]\n')
+        tab.write('# bias (only the pattern is used: its level is set from the dark scaled)\tcamera\tnight\tshape\tfrom\tmedian [ADU]\tmedian current [ADU/s]\n')
         for rel, c, n, shp, how in biases:
-            tab.write(f'{rel}\t{c}\t{n}\t{shp[1]}x{shp[0]}\t{how}\t{float(np.nanmedian(_image(os.path.join(dest, rel)))):.0f}\n')
+            q = fits.getheader(os.path.join(dest, rel)).get('MEDCURR', 0.0)
+            tab.write(f'{rel}\t{c}\t{n}\t{shp[1]}x{shp[0]}\t{how}\t{float(np.nanmedian(_image(os.path.join(dest, rel)))):.0f}\t{q}\n')
     print(f'{time.strftime("%F %T")} darkfor: {len(objs)} objects, {len(masters)} masters, {len(biases)} biases', flush=True)
     info = {}
     with ProcessPoolExecutor(workers) as ex:
