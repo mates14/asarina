@@ -551,19 +551,45 @@ def undark_class(status, left):
     return 'D'
 
 
-def raw_image(dest, path, undark=None):
-    """The raw data of an archived frame (numpy), undoing an RTS1 dark subtraction (class A, B);
+FOREIGN_MIN, FOREIGN_MAX, FOREIGN_ROWS = 20, 60, 23   # first rows found foreign: masked, >= 23 (64 KiB + 1)
+
+
+def load_tables(dest):
+    """{'undark': {path: row}, 'foreign': {path: rows to mask from row 0}} of an archive."""
+    und = {l.split('\t', 1)[0]: l.rstrip('\n').split('\t') for l in open(os.path.join(dest, 'undark.tsv'))
+           if not l.startswith('#')} if os.path.exists(os.path.join(dest, 'undark.tsv')) else {}
+    foreign = {}
+    if os.path.exists(os.path.join(dest, 'damaged-rows.tsv')):
+        for l in open(os.path.join(dest, 'damaged-rows.tsv')):
+            if l.startswith('#'):
+                continue
+            t = l.split('\t')
+            if t[1] != 'unreadable' and FOREIGN_MIN <= int(t[2]) <= FOREIGN_MAX:
+                foreign[t[0]] = max(FOREIGN_ROWS, int(t[2]) + 1)
+    return {'undark': und, 'foreign': foreign}
+
+
+def raw_image(dest, path, undark=None, foreign=None):
+    """The raw data of an archived frame (numpy float), undoing an RTS1 dark subtraction (class A, B);
     None for a frame that cannot be made raw (D, X).  undark: {path: row} of undark.tsv.
+    foreign: {path: n} (load_tables): the first n rows, written over by the pipeline / imgproc race
+    (the file moved before it was closed), are set to NaN.
     Flat-divided frames (engine-calibrated.tsv with FLAT) are the caller's to leave out."""
+    import numpy as np
     if undark is None or path not in undark:
-        return _image(os.path.join(dest, path))
-    r = undark[path]
-    c = r[7] if len(r) > 7 else undark_class(r[3], float(r[4]) if r[4] else None)
-    if c in ('A', 'B'):
-        return _image(os.path.join(dest, path)) + _image(r[2])
-    if c == 'C':
-        return _image(os.path.join(dest, path))
-    return None
+        a = _image(os.path.join(dest, path))
+    else:
+        r = undark[path]
+        c = r[7] if len(r) > 7 else undark_class(r[3], float(r[4]) if r[4] else None)
+        if c in ('A', 'B'):
+            a = _image(os.path.join(dest, path)) + _image(r[2])
+        elif c == 'C':
+            a = _image(os.path.join(dest, path))
+        else:
+            return None
+    if foreign and path in foreign:
+        a[:foreign[path]] = np.nan
+    return a
 
 
 def cmd_undark(dest, workers=2):
