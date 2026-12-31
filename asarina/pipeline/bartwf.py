@@ -13,6 +13,9 @@ old scattered trees into one archive ordered by date (~/bart-omc, an RTS2-style 
                                  is), in frame + dark (1), pixels clipped at 0; raw = frame + dark
   bartwf.py rows DEST            frames whose first / last rows belong to another exposure (a 64 KiB
                                  buffer of another file written over them): DEST/damaged-rows.tsv
+  bartwf.py masterdarks DEST     master darks per camera, night, exposure and readout window
+                                 (DEST/calib/darks/..., DEST/calib/darks.tsv) and the master dark
+                                 of every raw object (DEST/calib/darkfor.tsv: nearest night)
   bartwf.py build DB LIST DEST [--execute]
                                  the archive: the frames of LIST (path + arcsec/px, e.g. ~/ssz)
                                  at 15.5-18.5"/px, unbinned; the unsolved frames beside them; the
@@ -683,9 +686,159 @@ def cmd_rows(dest, workers=2):
     print(f'{time.strftime("%F %T")} rows: done', flush=True)
 
 
+def exposure(h):
+    """EXPOSURE in seconds (the 2002 headers give 1/100 s: 12000 = 120 s)."""
+    e = h.get('EXPOSURE', h.get('EXPTIME'))
+    try:
+        e = float(e)
+    except (TypeError, ValueError):
+        return None
+    return round(e / 100 if e > 1000 else e, 2)
+
+
+def window(a):
+    """The readout-window key: the all-zero columns of the frame ('std' = 1530-1535, 'none', or the list)."""
+    import numpy as np
+    z = np.flatnonzero((np.nan_to_num(a, nan=1) <= 0).all(axis=0)).tolist()
+    if z == list(range(1530, 1536)):
+        return 'std'
+    if not z:
+        return 'none'
+    return 'z' + '-'.join(map(str, z)) if len(z) <= 8 else f'z{len(z)}'
+
+
+def _cams(dest):
+    cam = {}
+    for line in open(os.path.join(dest, 'cameras.tsv')):
+        if not line.startswith('#'):
+            n, sl, c = line.split('\t')[:3]
+            cam[(n, sl)] = c
+    return cam
+
+
+def _frame_info(args):
+    dest, dst, kind, tabs = args
+    from astropy.io import fits
+    warnings.simplefilter('ignore')
+    try:
+        with fits.open(os.path.join(dest, dst)) as h:
+            hd = next(u for u in h if u.header.get('NAXIS') == 2).header
+        a = raw_image(dest, dst, tabs['undark'], tabs['foreign'])
+    except Exception:
+        return dst, None
+    if a is None:
+        return dst, None
+    return dst, (exposure(hd), window(a), a.shape, hd.get('CAMD_CCD'))
+
+
+def _combine(stack):
+    import numpy as np
+    st = np.array(stack)
+    if len(st) < 5:
+        return np.nanmedian(st, axis=0)
+    med = np.nanmedian(st, axis=0)
+    mad = 1.4826 * np.nanmedian(np.abs(st - med), axis=0)
+    ok = np.abs(st - med) <= 3 * np.maximum(mad, 1)
+    with np.errstate(invalid='ignore'):
+        return np.where(ok.sum(0) > 0, np.nansum(np.where(ok, st, 0), 0) / ok.sum(0), med)
+
+
+def cmd_masterdarks(dest, workers=2, minn=3):
+    import collections
+    import datetime as dt
+    import numpy as np
+    from astropy.io import fits
+    from concurrent.futures import ProcessPoolExecutor
+    tabs = load_tables(dest)
+    cam = _cams(dest)
+    eng = {l.split('\t', 1)[0]: l.rstrip('\n').split('\t') for l in open(os.path.join(dest, 'engine-calibrated.tsv'))
+           if not l.startswith('#')}
+    darks, objs = [], []
+    for line in open(os.path.join(dest, 'manifest.tsv')):
+        dst, md5, kind, night, slot = line.split('\t')[:5]
+        c = cam.get((night, slot))
+        if c not in ('ST8-A', 'ST8-B'):
+            continue
+        if kind == 'dark' and dst not in eng:          # not dark-subtracted by the engine itself
+            darks.append((dst, c, night))
+        elif kind in ('object', 'failed'):
+            e = eng.get(dst)
+            if e and e[3] != '-':                      # flat-divided: left out
+                continue
+            objs.append((dst, c, night))
+    print(f'{time.strftime("%F %T")} masterdarks: {len(darks)} darks, {len(objs)} raw objects', flush=True)
+    info = {}
+    with ProcessPoolExecutor(workers) as ex:
+        allf = [(dest, d, 'dark', tabs) for d, c, n in darks] + [(dest, d, 'object', tabs) for d, c, n in objs]
+        for k, (dst, r) in enumerate(ex.map(_frame_info, allf, chunksize=20)):
+            info[dst] = r
+            if k % 5000 == 0:
+                print(f'{time.strftime("%F %T")} masterdarks: read {k}/{len(allf)}', flush=True)
+    groups = collections.defaultdict(list)
+    for d, c, n in darks:
+        r = info.get(d)
+        if r and r[0]:
+            groups[(c, n, r[0], r[1], r[2])].append(d)
+    os.makedirs(os.path.join(dest, 'calib', 'darks'), exist_ok=True)
+    masters = []
+    with open(os.path.join(dest, 'calib', 'darks.tsv'), 'w') as tab:
+        tab.write('# master dark\tcamera\tnight\texposure [s]\twindow\tframes combined\tmedian [ADU]\tccd temp (mean, if known)\n')
+        for (c, n, e, w, shape), ds in sorted(groups.items()):
+            if len(ds) < minn:
+                continue
+            stack = [raw_image(dest, d, tabs['undark'], tabs['foreign']) for d in ds]
+            m = _combine(stack).astype(np.float32)
+            temps = [float(info[d][3]) for d in ds if info[d][3] is not None]
+            rel = os.path.join('calib', 'darks', c, n, f'dark-{e:g}s-{w}.fits')
+            os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
+            h = fits.Header()
+            h['CAMERA'] = c; h['NIGHT'] = n; h['EXPTIME'] = e; h['WINDOW'] = w; h['NCOMBINE'] = len(ds)
+            if temps:
+                h['CCD_TEMP'] = round(sum(temps) / len(temps), 1)
+            h['COMBINE'] = 'median' if len(ds) < 5 else 'mean, 3 sigma (MAD) clipped'
+            for i, d in enumerate(ds[:99]):
+                h[f'IMCMB{i + 1:03d}'] = os.path.basename(d)
+            fits.PrimaryHDU(m, h).writeto(os.path.join(dest, rel), overwrite=True)
+            masters.append((rel, c, n, e, w, shape))
+            tab.write('\t'.join(map(str, (rel, c, n, e, w, len(ds), f'{float(np.nanmedian(m)):.0f}',
+                                           h.get('CCD_TEMP', '-')))) + '\n')
+    print(f'{time.strftime("%F %T")} masterdarks: {len(masters)} master darks', flush=True)
+    day = lambda n: dt.date(int(n[:4]), int(n[4:6]), int(n[6:8])).toordinal() if n[:8].isdigit() else None
+    by = collections.defaultdict(list)
+    for m in masters:
+        by[(m[1], m[3], m[4], m[5])].append((day(m[2]), m[0]))
+    anyexp = collections.defaultdict(list)
+    for m in masters:
+        anyexp[(m[1], m[4], m[5])].append((day(m[2]), m[0], m[3]))
+    stat = collections.Counter()
+    with open(os.path.join(dest, 'calib', 'darkfor.tsv'), 'w') as tab:
+        tab.write('# raw object\tcamera\texposure\twindow\tmaster dark\tnights away\tdark exposure (scale = exposure / it)\n')
+        for d, c, n in objs:
+            r = info.get(d)
+            if not r or not r[0]:
+                stat['no info'] += 1
+                continue
+            e, w, shape = r[0], r[1], r[2]
+            nd = day(n)
+            cands = by.get((c, e, w, shape))
+            if cands and nd is not None:
+                dd, rel = min(cands, key=lambda x: abs(x[0] - nd))
+                tab.write('\t'.join(map(str, (d, c, e, w, rel, dd - nd, e))) + '\n')
+                stat['same exposure, ' + ('same night' if dd == nd else '<= 7 nights' if abs(dd - nd) <= 7 else 'farther')] += 1
+            elif anyexp.get((c, w, shape)) and nd is not None:
+                dd, rel, de = min(anyexp[(c, w, shape)], key=lambda x: (abs(x[0] - nd), -x[2]))
+                tab.write('\t'.join(map(str, (d, c, e, w, rel, dd - nd, de))) + '\n')
+                stat['other exposure (to scale)'] += 1
+            else:
+                stat['no master dark of this camera and window'] += 1
+    print(f'{time.strftime("%F %T")} masterdarks: objects {dict(stat)}', flush=True)
+
+
 if __name__ == '__main__':
     if len(sys.argv) >= 4 and sys.argv[1] == 'scan':
         cmd_scan(sys.argv[2], sys.argv[3:], int(os.environ.get('BARTWF_WORKERS', '2')))
+    elif len(sys.argv) == 3 and sys.argv[1] == 'masterdarks':
+        cmd_masterdarks(os.path.expanduser(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == 'rows':
         cmd_rows(os.path.expanduser(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == 'undark':
