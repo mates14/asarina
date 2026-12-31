@@ -11,6 +11,8 @@ old scattered trees into one archive ordered by date (~/bart-omc, an RTS2-style 
                                  is the dark it names still there, and is it the one subtracted?
                                  DEST/undark.tsv: the dark's hot pixels left in the frame (0 when it
                                  is), in frame + dark (1), pixels clipped at 0; raw = frame + dark
+  bartwf.py rows DEST            frames whose first / last rows belong to another exposure (a 64 KiB
+                                 buffer of another file written over them): DEST/damaged-rows.tsv
   bartwf.py build DB LIST DEST [--execute]
                                  the archive: the frames of LIST (path + arcsec/px, e.g. ~/ssz)
                                  at 15.5-18.5"/px, unbinned; the unsolved frames beside them; the
@@ -594,9 +596,72 @@ def cmd_undark(dest, workers=2):
     print(f'{time.strftime("%F %T")} undark: done', flush=True)
 
 
+def row_scores(a):
+    """Robust spread of each row against the column profile of the frame's middle rows (1 = typical)."""
+    import numpy as np
+    ny = a.shape[0]
+    good = np.median(a[ny // 4: 3 * ny // 4], axis=0)
+    d = a - good[None, :]
+    d = d - np.median(d, axis=1, keepdims=True)
+    sc = np.median(np.abs(d), axis=1)
+    return sc / max(float(np.median(sc[ny // 4: 3 * ny // 4])), 1e-9)
+
+
+def damaged_rows(a, maxrows=300, minratio=1.8):
+    """(rows from the start, rows from the end, step ratios) of a block of foreign rows: from the edge
+    (row 0 / the last row skipped: they often stand out alone) a run of rows evenly far from the
+    frame's column profile, ending in a sharp step down to normal rows.  The example (2002-04-05)
+    has rows 1-21 (0-based) of another exposure of the field: 64 KiB of pixels."""
+    import numpy as np
+    sc = row_scores(a)
+    out = []
+    for seq in (sc[1:maxrows + 1], sc[::-1][1:maxrows + 1]):
+        best = (0.0, 0)
+        for n in range(3, maxrows - 31):
+            inside, after = seq[:n], seq[n + 1:n + 31]
+            b = float(np.median(after))
+            r = float(np.median(inside)) / max(b, 1e-9)
+            if r > minratio and np.percentile(inside, 10) > 1.3 * b and seq[n + 1] < 1.3 * b and r > best[0]:
+                best = (r, n)
+        out.append((best[1] + 1 if best[1] else 0, round(best[0], 2)))
+    return out[0][0], out[1][0], (out[0][1], out[1][1])
+
+
+def _rows_one(args):
+    dest, path = args
+    try:
+        a = _image(os.path.join(dest, path))
+    except Exception as e:
+        return path, 'unreadable', '', '', type(e).__name__
+    if a.shape[1] == 1536:
+        a = a[:, :1526]                         # the zero edge columns (and an offset window) of the format
+    n0, n1, (r0, r1) = damaged_rows(a)
+    return path, f'{a.shape[0]}x{a.shape[1]}', str(n0), str(n1), f'{r0} {r1}'
+
+
+def cmd_rows(dest, workers=2):
+    from concurrent.futures import ProcessPoolExecutor
+    out = os.path.join(dest, 'damaged-rows.tsv')
+    done = {line.split('\t', 1)[0] for line in open(out) if not line.startswith('#')} if os.path.exists(out) else set()
+    todo = [line.split('\t', 1)[0] for line in open(os.path.join(dest, 'manifest.tsv'))]
+    todo = [p for p in todo if p not in done]
+    print(f'{time.strftime("%F %T")} rows: {len(todo)} frames', flush=True)
+    with open(out, 'a') as o, ProcessPoolExecutor(workers) as ex:
+        if not done:
+            o.write('# path\tshape\tforeign rows at the start (row 0 on)\tat the end\tstep ratios (start end)\n')
+        for n, r in enumerate(ex.map(_rows_one, [(dest, p) for p in todo], chunksize=20)):
+            o.write('\t'.join(r) + '\n')
+            if n % 1000 == 0:
+                o.flush()
+                print(f'{time.strftime("%F %T")} rows: {n}/{len(todo)}', flush=True)
+    print(f'{time.strftime("%F %T")} rows: done', flush=True)
+
+
 if __name__ == '__main__':
     if len(sys.argv) >= 4 and sys.argv[1] == 'scan':
         cmd_scan(sys.argv[2], sys.argv[3:], int(os.environ.get('BARTWF_WORKERS', '2')))
+    elif len(sys.argv) == 3 and sys.argv[1] == 'rows':
+        cmd_rows(os.path.expanduser(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == 'undark':
         cmd_undark(os.path.expanduser(sys.argv[2]))
     elif len(sys.argv) in (5, 6) and sys.argv[1] == 'build':
