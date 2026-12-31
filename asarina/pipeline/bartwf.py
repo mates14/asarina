@@ -822,9 +822,7 @@ def cmd_masterdarks(dest, workers=2, minn=3):
         r = info.get(d)
         if r and r[4] is not None and c in core:
             hot = r[4] if r[2][1] == 1536 else [(i // 1536 + 1) * 1536 + i % 1536 + 1 for i in r[4].tolist()]
-            k, sh = _hot_shift(hot, core[c], r[2][1])
-            if r[2][1] == 1530:
-                sh = (sh[0] + 1, sh[1] + 1)               # back to the frame's own coordinates
+            k, sh = _hot_shift(hot, core[c], r[2][1])     # 1530 frames mapped by (+1, +1): 0,0 = normal, as shifts.tsv
             dshift[d] = f'{sh[0]},{sh[1]}' if k >= 10 else '?'
     oshift = {}
     if os.path.exists(os.path.join(dest, 'shifts.tsv')):
