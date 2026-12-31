@@ -14,8 +14,12 @@ old scattered trees into one archive ordered by date (~/bart-omc, an RTS2-style 
   bartwf.py rows DEST            frames whose first / last rows belong to another exposure (a 64 KiB
                                  buffer of another file written over them): DEST/damaged-rows.tsv
   bartwf.py masterdarks DEST     master darks per camera, night, exposure and readout window
-                                 (DEST/calib/darks/..., DEST/calib/darks.tsv) and the master dark
-                                 of every raw object (DEST/calib/darkfor.tsv: nearest night)
+                                 (DEST/calib/darks/..., DEST/calib/darks.tsv), then darkfor
+  bartwf.py darkfor DEST         the dark of every raw object (DEST/calib/darkfor.tsv): a master of
+                                 the same exposure within DARK_NEAR nights, else one of another
+                                 exposure scaled with a bias (DEST/calib/bias.tsv: camera A's 1 s
+                                 masters, camera B's 2 D60 - D120), else the nearest of the same
+                                 exposure; objects of a shifted readout window get a shifted master
   bartwf.py build DB LIST DEST [--execute]
                                  the archive: the frames of LIST (path + arcsec/px, e.g. ~/ssz)
                                  at 15.5-18.5"/px, unbinned; the unsolved frames beside them; the
@@ -853,40 +857,165 @@ def cmd_masterdarks(dest, workers=2, minn=3):
             tab.write('\t'.join(map(str, (rel, c, n, e, w, len(j[3]), med, temp))) + '\n')
             tab.flush()
     print(f'{time.strftime("%F %T")} masterdarks: {len(masters)} master darks', flush=True)
-    day = lambda n: dt.date(int(n[:4]), int(n[4:6]), int(n[6:8])).toordinal() if n[:8].isdigit() else None
+    cmd_darkfor(dest, workers)
+
+
+DARK_NEAR = 7     # [nights] a master of the same exposure this near is used as it is
+
+
+def _obj_info(args):
+    dest, dst = args
+    from astropy.io import fits
+    warnings.simplefilter('ignore')
+    try:
+        with fits.open(os.path.join(dest, dst)) as h:
+            hd = next(u for u in h if u.header.get('NAXIS') == 2).header
+        return dst, (exposure(hd), (int(hd['NAXIS2']), int(hd['NAXIS1'])))
+    except Exception:
+        return dst, None
+
+
+def shifted(a, dy, dx):
+    """The dark of a frame read with the window shifted by (dy, dx) (shifts.tsv: frame pixel (y, x)
+    is the camera's pixel (y + dy, x + dx)); NaN where the master has no pixel."""
+    import numpy as np
+    out = np.full(a.shape, np.nan, np.float32)
+    ny, nx = a.shape
+    ys, xs = slice(max(0, -dy), min(ny, ny - dy)), slice(max(0, -dx), min(nx, nx - dx))
+    out[ys, xs] = a[max(0, dy):min(ny, ny + dy), max(0, dx):min(nx, nx + dx)]
+    return out
+
+
+def dark_for(dest, row):
+    """The dark (numpy float32) of a raw object from its darkfor.tsv row (as split by tabs)."""
+    import numpy as np
+    obj, cam, e, sh, rel, away, de, bias = row[:8]
+    m = _image(os.path.join(dest, rel)).astype(np.float32)
+    if float(de) != float(e):
+        b = _image(os.path.join(dest, bias)).astype(np.float32)
+        m = b + (m - b) * (float(e) / float(de))
+    dy, dx = map(int, sh.split(','))
+    return shifted(m, dy, dx) if (dy, dx) != (0, 0) else m
+
+
+def cmd_darkfor(dest, workers=2):
+    import collections
+    import datetime as dt
+    import numpy as np
+    from astropy.io import fits
+    from concurrent.futures import ProcessPoolExecutor
+    cam = _cams(dest)
+    eng = {l.split('\t', 1)[0]: l.rstrip('\n').split('\t') for l in open(os.path.join(dest, 'engine-calibrated.tsv'))
+           if not l.startswith('#')}
+    und = {l.split('\t', 1)[0]: l.rstrip('\n').split('\t') for l in open(os.path.join(dest, 'undark.tsv'))
+           if not l.startswith('#')}
+    objs = []
+    for line in open(os.path.join(dest, 'manifest.tsv')):
+        dst, md5, kind, night, slot = line.split('\t')[:5]
+        c = cam.get((night, slot))
+        if c in ('ST8-A', 'ST8-B') and kind in ('object', 'failed'):
+            e = eng.get(dst)
+            if e and e[3] != '-':
+                continue                                   # flat-divided
+            if dst in und and und[dst][7] not in ('A', 'B', 'C'):
+                continue                                   # cannot be made raw
+            objs.append((dst, c, night))
+    oshift = {}
+    for line in open(os.path.join(dest, 'shifts.tsv')):
+        if not line.startswith('#'):
+            t = line.split('\t')
+            oshift[t[0]] = t[2] if t[2] not in ('-', '?', '') else '0,0'
+    masters = []
+    for line in open(os.path.join(dest, 'calib', 'darks.tsv')):
+        if not line.startswith('#'):
+            rel, c, n, e, w = line.split('\t')[:5]
+            if w == '0,0':
+                masters.append((rel, c, n, float(e)))
+    day = lambda n: dt.date(int(n[:4]), int(n[4:6]), int(n[6:8])).toordinal()
+    shape = {}
+    for rel, c, n, e in masters:
+        shape[rel] = fits.getdata(os.path.join(dest, rel)).shape
+    # bias: camera A's 1 s masters; camera B (no 1 s darks): 2 D60 - D120 of a night with both
+    os.makedirs(os.path.join(dest, 'calib', 'bias'), exist_ok=True)
+    biases = []
+    for rel, c, n, e in masters:
+        if e <= 1.0:
+            biases.append((rel, c, n, shape[rel], '1 s master'))
+    pairs = collections.defaultdict(dict)
+    for rel, c, n, e in masters:
+        pairs[(c, n, shape[rel])][e] = rel
+    for (c, n, shp), d in sorted(pairs.items()):
+        if 60.0 in d and 120.0 in d and not any(b[1] == c and b[2] == n and b[3] == shp for b in biases):
+            b = 2 * _image(os.path.join(dest, d[60.0])) - _image(os.path.join(dest, d[120.0]))
+            rel = os.path.join('calib', 'bias', c, f'{n}-bias-{shp[1]}.fits')
+            os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
+            h = fits.Header(); h['CAMERA'] = c; h['NIGHT'] = n; h['BIASFROM'] = '2 D60 - D120'
+            h['D60'] = os.path.basename(d[60.0]); h['D120'] = os.path.basename(d[120.0])
+            fits.PrimaryHDU(b.astype(np.float32), h).writeto(os.path.join(dest, rel), overwrite=True)
+            biases.append((rel, c, n, shp, '2 D60 - D120'))
+    with open(os.path.join(dest, 'calib', 'bias.tsv'), 'w') as tab:
+        tab.write('# bias\tcamera\tnight\tshape\tfrom\tmedian [ADU]\n')
+        for rel, c, n, shp, how in biases:
+            tab.write(f'{rel}\t{c}\t{n}\t{shp[1]}x{shp[0]}\t{how}\t{float(np.nanmedian(_image(os.path.join(dest, rel)))):.0f}\n')
+    print(f'{time.strftime("%F %T")} darkfor: {len(objs)} objects, {len(masters)} masters, {len(biases)} biases', flush=True)
+    info = {}
+    with ProcessPoolExecutor(workers) as ex:
+        for k, (dst, r) in enumerate(ex.map(_obj_info, [(dest, d) for d, c, n in objs], chunksize=50)):
+            info[dst] = r
+            if k % 10000 == 0:
+                print(f'{time.strftime("%F %T")} darkfor: read {k}/{len(objs)}', flush=True)
     by = collections.defaultdict(list)
-    for m in masters:
-        by[(m[1], m[3], m[4], m[5])].append((day(m[2]), m[0]))
-    anyexp = collections.defaultdict(list)
-    for m in masters:
-        anyexp[(m[1], m[4], m[5])].append((day(m[2]), m[0], m[3]))
+    for rel, c, n, e in masters:
+        by[(c, shape[rel])].append((day(n), rel, e))
+    bby = collections.defaultdict(list)
+    for rel, c, n, shp, how in biases:
+        bby[(c, shp)].append((day(n), rel))
     stat = collections.Counter()
     with open(os.path.join(dest, 'calib', 'darkfor.tsv'), 'w') as tab:
-        tab.write('# raw object\tcamera\texposure\twindow\tmaster dark\tnights away\tdark exposure (scale = exposure / it)\n')
+        tab.write('# raw object\tcamera\texposure [s]\twindow shift dy,dx\tmaster dark\tnights away\t'
+                  'master exposure [s]\tbias (when scaled)\thow\n')
         for d, c, n in objs:
             r = info.get(d)
             if not r or not r[0]:
-                stat['no info'] += 1
+                stat['no exposure'] += 1
                 continue
-            e, w, shape = r[0], oshift.get(d, '0,0'), r[2]
+            e, shp = r
+            sh = oshift.get(d, '0,0')
             nd = day(n)
-            cands = by.get((c, e, w, shape))
-            if cands and nd is not None:
-                dd, rel = min(cands, key=lambda x: abs(x[0] - nd))
-                tab.write('\t'.join(map(str, (d, c, e, w, rel, dd - nd, e))) + '\n')
-                stat['same exposure, ' + ('same night' if dd == nd else '<= 7 nights' if abs(dd - nd) <= 7 else 'farther')] += 1
-            elif anyexp.get((c, w, shape)) and nd is not None:
-                dd, rel, de = min(anyexp[(c, w, shape)], key=lambda x: (abs(x[0] - nd), -x[2]))
-                tab.write('\t'.join(map(str, (d, c, e, w, rel, dd - nd, de))) + '\n')
-                stat['other exposure (to scale)'] += 1
-            else:
-                stat['no master dark of this camera and window'] += 1
-    print(f'{time.strftime("%F %T")} masterdarks: objects {dict(stat)}', flush=True)
+            cands = by.get((c, shp), [])
+            same = [x for x in cands if x[2] == e]
+            near_same = min(same, key=lambda x: abs(x[0] - nd)) if same else None
+            other = [x for x in cands if x[2] != e and x[2] > 1.0]
+            near_other = min(other, key=lambda x: (abs(x[0] - nd), abs(x[2] - e))) if other else None
+            bs = bby.get((c, shp), [])
+            pick = how = None
+            if near_same and abs(near_same[0] - nd) <= DARK_NEAR:
+                pick, how = near_same, 'same exposure'
+            elif near_other and bs and abs(near_other[0] - nd) <= DARK_NEAR:
+                pick, how = near_other, 'scaled'
+            elif near_same:
+                pick, how = near_same, 'same exposure, far'
+            elif near_other and bs:
+                pick, how = near_other, 'scaled, far'
+            if not pick:
+                stat['no master'] += 1
+                continue
+            bias = '-'
+            if pick[2] != e:
+                bias = min(bs, key=lambda x: abs(x[0] - pick[0]))[1]
+            if sh != '0,0':
+                how += ', shifted'
+            tab.write('\t'.join(map(str, (d, c, e, sh, pick[1], pick[0] - nd, pick[2], bias, how))) + '\n')
+            away = abs(pick[0] - nd)
+            stat[how + (' (same night)' if away == 0 else ' (<= 7 nights)' if away <= 7 else ' (> 7 nights)')] += 1
+    print(f'{time.strftime("%F %T")} darkfor: {dict(sorted(stat.items()))}', flush=True)
 
 
 if __name__ == '__main__':
     if len(sys.argv) >= 4 and sys.argv[1] == 'scan':
         cmd_scan(sys.argv[2], sys.argv[3:], int(os.environ.get('BARTWF_WORKERS', '2')))
+    elif len(sys.argv) == 3 and sys.argv[1] == 'darkfor':
+        cmd_darkfor(os.path.expanduser(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == 'masterdarks':
         cmd_masterdarks(os.path.expanduser(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == 'rows':
