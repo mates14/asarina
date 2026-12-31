@@ -827,7 +827,7 @@ def cmd_masterdarks(dest, workers=2, minn=3):
         if r and r[4] is not None and c in core:
             hot = r[4] if r[2][1] == 1536 else [(i // 1536 + 1) * 1536 + i % 1536 + 1 for i in r[4].tolist()]
             k, sh = _hot_shift(hot, core[c], r[2][1])     # 1530 frames mapped by (+1, +1): 0,0 = normal, as shifts.tsv
-            dshift[d] = f'{sh[0]},{sh[1]}' if k >= 10 else '?'
+            dshift[d] = f'{-sh[0]},{-sh[1]}' if k >= 10 else '?'      # shifts.tsv convention
     oshift = {}
     if os.path.exists(os.path.join(dest, 'shifts.tsv')):
         for line in open(os.path.join(dest, 'shifts.tsv')):
@@ -876,13 +876,13 @@ def _obj_info(args):
 
 
 def shifted(a, dy, dx):
-    """The dark of a frame read with the window shifted by (dy, dx) (shifts.tsv: frame pixel (y, x)
-    is the camera's pixel (y + dy, x + dx)); NaN where the master has no pixel."""
+    """The dark of a frame read with the window shifted by (dy, dx) (shifts.tsv: the camera's pixel
+    (y, x) is the frame's pixel (y + dy, x + dx)); NaN where the master has no pixel."""
     import numpy as np
     out = np.full(a.shape, np.nan, np.float32)
     ny, nx = a.shape
     ys, xs = slice(max(0, -dy), min(ny, ny - dy)), slice(max(0, -dx), min(nx, nx - dx))
-    out[ys, xs] = a[max(0, dy):min(ny, ny + dy), max(0, dx):min(nx, nx + dx)]
+    out[max(0, dy):min(ny, ny + dy), max(0, dx):min(nx, nx + dx)] = a[ys, xs]
     return out
 
 
@@ -932,8 +932,9 @@ def cmd_darkfor(dest, workers=2):
     oshift = {}
     for line in open(os.path.join(dest, 'shifts.tsv')):
         if not line.startswith('#'):
-            t = line.split('\t')
-            oshift[t[0]] = t[2] if t[2] not in ('-', '?', '') else '0,0'
+            t = line.split('\t')                         # a shift only where most bands agree (bright
+            if t[2] not in ('-', '?', '') and int(t[3]) >= 5 and int(t[3]) >= 0.5 * int(t[4]):
+                oshift[t[0]] = t[2]                       # frames give single-band false shifts)
     masters = []
     for line in open(os.path.join(dest, 'calib', 'darks.tsv')):
         if not line.startswith('#'):
@@ -1009,7 +1010,7 @@ def cmd_darkfor(dest, workers=2):
                 pick, how = near_same, 'same exposure'
             elif near_other and bs and abs(near_other[0] - nd) <= DARK_NEAR:
                 pick, how = near_other, 'scaled'
-            elif near_same:
+            elif near_same and (not (near_other and bs) or abs(near_same[0] - nd) <= abs(near_other[0] - nd)):
                 pick, how = near_same, 'same exposure, far'
             elif near_other and bs:
                 pick, how = near_other, 'scaled, far'
