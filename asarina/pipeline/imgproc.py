@@ -506,6 +506,8 @@ def main():
                              'once WCS is available; unset disables annotation')
 
     calib = parser.add_argument_group('calibration')
+    calib.add_argument('--precalibrated', action='store_true',
+                       help='The frame is calibrated already (e.g. bartwf calframe): no dark or flat')
     calib.add_argument('--smart-dark', metavar='CALIB.npy',
                        help='Per-pixel dark model (.npy); bypasses master dark+flat')
 
@@ -644,6 +646,7 @@ def main():
         daily_summary_dir=args.daily_summary_dir,
         stat_dir=args.stat_dir,
         smart_dark_calib=args.smart_dark,
+        precalibrated=args.precalibrated,
         pixel_scale=args.pixel_scale,
         solve_hints_only=args.solve_hints_only,
         solve_time=args.solve_time,

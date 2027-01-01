@@ -23,6 +23,10 @@ old scattered trees into one archive ordered by date (~/bart-omc, an RTS2-style 
   bartwf.py cloudscan DEST       level, noise, star count of every raw object (DEST/calib/clouds.tsv)
   bartwf.py flats DEST           pixel-to-pixel flats per camera epoch (DEST/calib/flats/, flats.tsv)
                                  from real flats and cloud frames; see FLAT_EPOCHS
+  bartwf.py calframe DEST OUTDIR PATH...   calibrated frames for asarina-imgproc --precalibrated:
+                                 (raw - dark) / flat, masked pixels set to the background, a
+                                 header of today's keywords (DATE-OBS, JD, EXPTIME in s, FILTER,
+                                 ORIRA/ORIDEC, CCD_NAME BART-ST8A/B, GAIN, SATFRAC)
   bartwf.py build DB LIST DEST [--execute]
                                  the archive: the frames of LIST (path + arcsec/px, e.g. ~/ssz)
                                  at 15.5-18.5"/px, unbinned; the unsolved frames beside them; the
@@ -1211,9 +1215,88 @@ def flat_for(dest, camera, night, shape):
     return f[1:1021, 1:1531] if tuple(shape) == (1020, 1530) else f
 
 
+ST8_GAIN = 2.3           # [e-/ADU] SBIG ST-8 (KAF-1600)
+ST8_SATURATION = 60000   # [ADU] raw
+
+
+def calframe(dest, path, tabs, darkrow, camera):
+    """(data float32, header) of the calibrated frame; None when it cannot be made."""
+    import numpy as np
+    from astropy.io import fits
+    from astropy.time import Time
+    warnings.simplefilter('ignore')
+    with fits.open(os.path.join(dest, path)) as h:
+        src = next(u for u in h if u.header.get('NAXIS') == 2).header
+    raw = raw_image(dest, path, tabs['undark'], tabs['foreign'])
+    if raw is None:
+        return None
+    night = path.split('/')[1]
+    flat = flat_for(dest, camera, night, raw.shape)
+    if flat is None:
+        return None
+    sat = raw >= ST8_SATURATION
+    a = (raw - dark_for(dest, darkrow)) / flat
+    bad = ~np.isfinite(a)
+    if raw.shape[1] == 1536:
+        bad[:, 1530:] = True
+    a = a.astype(np.float32)
+    med = float(np.nanmedian(a[~bad]))
+    a[bad] = med
+    t = _time(src, path)
+    e = exposure(src)
+    hd = fits.Header()
+    f = str(src.get('FILTER', 'N')).strip() or 'N'
+    hd['DATE-OBS'] = t.strftime('%Y-%m-%dT%H:%M:%S')
+    hd['CTIME'] = int(Time(t).unix); hd['USEC'] = 0
+    hd['JD'] = float(Time(t).jd); hd['MJD-OBS'] = float(Time(t).mjd)
+    hd['EXPTIME'] = (e, '[s]'); hd['EXPOSURE'] = (e, '[s]')
+    hd['FILTER'] = 'N' if f in ('?', '-') else f
+    for k_out, keys in (('ORIRA', ('ORIRA', 'RASC', 'RA', 'OBJRA', 'TEL_RA')), ('ORIDEC', ('ORIDEC', 'DECL', 'DEC', 'OBJDEC', 'TEL_DEC'))):
+        for k in keys:
+            try:
+                hd[k_out] = float(src[k]); break
+            except (KeyError, ValueError, TypeError):
+                pass
+    hd['CCD_NAME'] = 'BART-' + camera.replace('-', ''); hd['CCD_TYPE'] = 'ST8'
+    hd['CCD_SER'] = {'ST8-A': '819901486', 'ST8-B': '819503145'}.get(camera, '')
+    hd['TELESCOP'] = 'BART-WF'; hd['GAIN'] = (ST8_GAIN, 'e-/ADU')
+    hd['IMAGETYP'] = 'object'
+    hd['SATFRAC'] = (round(float(sat.mean()), 4), 'fraction of the pixels saturated (raw)')
+    hd['BARTWF'] = (path, 'bart-omc frame')
+    hd['DARK'] = darkrow[4]; hd['FLAT'] = f'calib/flats/flat-{flat_epoch(camera, night)}.fits'
+    hd['MASKED'] = (int(bad.sum()), 'pixels set to the median (foreign rows, edge, no dark)')
+    for k in ('OBJECT', 'TARGET', 'CAM_TEMP', 'CAMD_CCD', 'TEL_LONG', 'TEL_LAT', 'TEL_ALT'):
+        if k in src:
+            hd[k] = src[k]
+    return a, hd
+
+
+def cmd_calframe(dest, outdir, paths):
+    from astropy.io import fits
+    tabs = load_tables(dest)
+    df = {l.split('\t', 1)[0]: l.rstrip('\n').split('\t') for l in open(os.path.join(dest, 'calib', 'darkfor.tsv'))
+          if not l.startswith('#')}
+    os.makedirs(outdir, exist_ok=True)
+    for p in paths:
+        p = os.path.relpath(os.path.join(dest, p), dest) if not p.startswith('/') else os.path.relpath(p, dest)
+        if p not in df:
+            print(f'{p}: no dark (not a raw object of camera A or B)', flush=True)
+            continue
+        r = calframe(dest, p, tabs, df[p], df[p][1])
+        if r is None:
+            print(f'{p}: cannot be calibrated', flush=True)
+            continue
+        a, hd = r
+        out = os.path.join(outdir, os.path.basename(p).split('.')[0] + '.fits')
+        fits.PrimaryHDU(a, hd).writeto(out, overwrite=True)
+        print(out, flush=True)
+
+
 if __name__ == '__main__':
     if len(sys.argv) >= 4 and sys.argv[1] == 'scan':
         cmd_scan(sys.argv[2], sys.argv[3:], int(os.environ.get('BARTWF_WORKERS', '2')))
+    elif len(sys.argv) >= 5 and sys.argv[1] == 'calframe':
+        cmd_calframe(os.path.expanduser(sys.argv[2]), os.path.expanduser(sys.argv[3]), sys.argv[4:])
     elif len(sys.argv) == 3 and sys.argv[1] == 'cloudscan':
         cmd_cloudscan(os.path.expanduser(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == 'flats':

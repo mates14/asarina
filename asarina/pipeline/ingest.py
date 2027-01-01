@@ -35,6 +35,7 @@ class PhotometryPipeline:
                  calib_dir_template: str = "/home/mates/flat{year}/",
                  # Alternative dark calibration
                  smart_dark_calib: str = None,
+                 precalibrated: bool = False,
                  # Astrometric solve
                  pixel_scale: float = None,
                  solve_hints_only: bool = False,
@@ -77,6 +78,7 @@ class PhotometryPipeline:
         self.calib_dir_template = calib_dir_template
 
         self.smart_dark_calib = smart_dark_calib
+        self.precalibrated = precalibrated
         self.pixel_scale = pixel_scale
         self.solve_hints_only = solve_hints_only
         self.solve_time = solve_time
@@ -207,6 +209,18 @@ class PhotometryPipeline:
             return None
         return Path(processed[0]).name
 
+    def _calibrate_none(self, image_path: Path, temp_dir: Path) -> Optional[str]:
+        """A frame calibrated elsewhere (bartwf calframe): copied into temp_dir as it is."""
+        import shutil
+        try:
+            fits.getheader(str(image_path))
+        except Exception as e:
+            self.failure = 'unreadable'
+            logger.error(f"{image_path.name}: {e}")
+            return None
+        shutil.copyfile(str(image_path), str(temp_dir / image_path.name))
+        return image_path.name
+
     def _calibrate_smart_dark(self, image_path: Path, temp_dir: Path) -> Optional[str]:
         """Per-pixel analytical dark correction (no flat field).
 
@@ -282,7 +296,9 @@ class PhotometryPipeline:
         or None on failure.
         """
         t = time.time()
-        if self.smart_dark_calib:
+        if self.precalibrated:
+            result = self._calibrate_none(image_path, temp_dir)
+        elif self.smart_dark_calib:
             result = self._calibrate_smart_dark(image_path, temp_dir)
         else:
             result = self._calibrate_standard(image_path, temp_dir)
