@@ -1216,6 +1216,7 @@ def flat_for(dest, camera, night, shape):
 
 
 ST8_GAIN = 2.3           # [e-/ADU] SBIG ST-8 (KAF-1600)
+BART_SITE = (49.9091, 14.7820, 530.0)   # Ondrejov: lat, lon (E), height [m] (GPS 2004, BART-historie)
 ST8_SATURATION = 60000   # [ADU] raw
 
 
@@ -1257,6 +1258,16 @@ def calframe(dest, path, tabs, darkrow, camera):
                 hd[k_out] = float(src[k]); break
             except (KeyError, ValueError, TypeError):
                 pass
+    hd['LATITUDE'], hd['LONGITUD'], hd['ALTITUDE'] = BART_SITE
+    if 'ORIRA' in hd and 'ORIDEC' in hd:
+        from astropy.coordinates import SkyCoord, EarthLocation, AltAz
+        import astropy.units as u
+        site = EarthLocation(lat=BART_SITE[0] * u.deg, lon=BART_SITE[1] * u.deg, height=BART_SITE[2] * u.m)
+        mid = Time(t) + (e or 0) / 2 * u.s
+        alt = SkyCoord(hd['ORIRA'] * u.deg, hd['ORIDEC'] * u.deg).transform_to(AltAz(obstime=mid, location=site)).alt.deg
+        if alt > 3:
+            hd['AIRMASS'] = (round(float(1 / np.sin(np.radians(alt + 244 / (165 + 47 * alt ** 1.1)))), 4),
+                             'of ORIRA/ORIDEC at mid exposure')
     hd['CCD_NAME'] = 'BART-' + camera.replace('-', ''); hd['CCD_TYPE'] = 'ST8'
     hd['CCD_SER'] = {'ST8-A': '819901486', 'ST8-B': '819503145'}.get(camera, '')
     hd['TELESCOP'] = 'BART-WF'; hd['GAIN'] = (ST8_GAIN, 'e-/ADU')
