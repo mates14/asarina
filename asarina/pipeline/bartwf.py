@@ -20,6 +20,9 @@ old scattered trees into one archive ordered by date (~/bart-omc, an RTS2-style 
                                  exposure scaled with a bias (DEST/calib/bias.tsv: camera A's 1 s
                                  masters, else two exposures of one night), else the nearest of the same
                                  exposure; objects of a shifted readout window get a shifted master
+  bartwf.py cloudscan DEST       level, noise, star count of every raw object (DEST/calib/clouds.tsv)
+  bartwf.py flats DEST           pixel-to-pixel flats per camera epoch (DEST/calib/flats/, flats.tsv)
+                                 from real flats and cloud frames; see FLAT_EPOCHS
   bartwf.py build DB LIST DEST [--execute]
                                  the archive: the frames of LIST (path + arcsec/px, e.g. ~/ssz)
                                  at 15.5-18.5"/px, unbinned; the unsolved frames beside them; the
@@ -1028,9 +1031,193 @@ def cmd_darkfor(dest, workers=2):
     print(f'{time.strftime("%F %T")} darkfor: {dict(sorted(stat.items()))}', flush=True)
 
 
+# The pixel-to-pixel structure of the flat goes with the camera's mounting, not with the filter
+# (cloud flats of one epoch agree across R/V/I/none at the noise level; camera A's differ before
+# and after it was put back with a new focusing thread on 2004-06-27, BART-historie).
+FLAT_EPOCHS = [('ST8-A', '00000000', '20040627', 'A1'), ('ST8-A', '20040627', '99999999', 'A2'),
+               ('ST8-B', '00000000', '99999999', 'B')]
+CLOUD_LEVEL, CLOUD_STARS = (3000, 40000), 200     # cloud frames: level [ADU], at most this many 8 sigma peaks
+FLAT_SMOOTH = 31                                  # [px] median removed: vignetting and tilt left to pyrt
+
+
+def flat_epoch(camera, night):
+    for c, a, b, name in FLAT_EPOCHS:
+        if c == camera and a <= night < b:
+            return name
+    return None
+
+
+def _cloud_one(args):
+    dest, r, tabs = args
+    import numpy as np
+    from astropy.io import fits
+    from scipy.ndimage import uniform_filter, median_filter
+    warnings.simplefilter('ignore')
+    try:
+        with fits.open(os.path.join(dest, r[0])) as h:
+            hd = next(u for u in h if u.header.get('NAXIS') == 2).header
+        a = raw_image(dest, r[0], tabs['undark'], tabs['foreign'])
+        if a is None:
+            return None
+        a = a[30:1000, 10:1520]
+        med = float(np.nanmedian(a))
+        sub = np.nan_to_num(a[::4, ::4], nan=med)
+        sm = median_filter(sub, 9)
+        resid = sub - sm
+        mad = 1.4826 * float(np.median(np.abs(resid - np.median(resid))))
+        big = uniform_filter(sm, 60)
+        return (r[0], r[1], str(hd.get('FILTER', '?')).strip(), r[2], round(med), round(mad, 1),
+                int((resid > 8 * max(mad, 1)).sum()), round(float(np.percentile(big, 95) - np.percentile(big, 5))))
+    except Exception:
+        return None
+
+
+def cmd_cloudscan(dest, workers=2):
+    from concurrent.futures import ProcessPoolExecutor
+    tabs = load_tables(dest)
+    rows = [l.rstrip('\n').split('\t') for l in open(os.path.join(dest, 'calib', 'darkfor.tsv')) if not l.startswith('#')]
+    with open(os.path.join(dest, 'calib', 'clouds.tsv'), 'w') as out, ProcessPoolExecutor(workers) as ex:
+        out.write('path\tcamera\tfilter\texposure\tlevel\tnoise\tstars\tlarge-scale range\n')
+        for k, res in enumerate(ex.map(_cloud_one, [(dest, r, tabs) for r in rows], chunksize=20)):
+            if res:
+                out.write('\t'.join(map(str, res)) + '\n')
+            if k % 5000 == 0:
+                print(f'{time.strftime("%F %T")} cloudscan: {k}/{len(rows)}', flush=True)
+
+
+def _to1536(a):
+    """A 1530x1020 frame in the 1536x1024 frame of the same camera: at (+1, +1)."""
+    import numpy as np
+    if a.shape == (1024, 1536):
+        return a
+    out = np.full((1024, 1536), np.nan, np.float32)
+    out[1:1021, 1:1531] = a
+    return out
+
+
+def _flat_one(args):
+    """A frame divided by its FLAT_SMOOTH median, stars masked (NaN), in 1536x1024."""
+    dest, path, drow, tabs, kind = args
+    import numpy as np
+    from scipy.ndimage import median_filter, binary_dilation
+    warnings.simplefilter('ignore')
+    try:
+        a = (raw_image(dest, path, tabs['undark'], tabs['foreign']) if kind == 'cloud'
+             else _image(os.path.join(dest, path)).astype(np.float32)) - dark_for(dest, drow)
+    except Exception:
+        return None
+    if a.shape[1] == 1536:
+        a[:, 1530:] = np.nan
+    sm = median_filter(np.nan_to_num(a, nan=float(np.nanmedian(a))), FLAT_SMOOTH)
+    q = a / sm
+    res = a - sm
+    mad = 1.4826 * np.nanmedian(np.abs(res - np.nanmedian(res)))
+    q[binary_dilation(res > 5 * mad, iterations=3)] = np.nan
+    return _to1536(q.astype(np.float32))
+
+
+def _flat_dark_row(dest, path, cam, night, e, masters, biases):
+    """A darkfor-like row for a flat frame (flats are not in darkfor.tsv)."""
+    import datetime as dt
+    day = lambda n: dt.date(int(n[:4]), int(n[4:6]), int(n[6:8])).toordinal()
+    nd = day(night)
+    same = [m for m in masters if m[3] == e]
+    m = min(same or masters, key=lambda m: abs(day(m[2]) - nd))
+    b = min(biases, key=lambda b: abs(day(b[2]) - day(m[2])))[0] if biases else '-'
+    return (path, cam, e, '0,0', m[0], 0, m[3], b)
+
+
+def cmd_flats(dest, workers=2, nmax=400, per_night=6):
+    import collections
+    import random
+    import numpy as np
+    from astropy.io import fits
+    from concurrent.futures import ProcessPoolExecutor
+    tabs = load_tables(dest)
+    cam = _cams(dest)
+    df = {l.split('\t', 1)[0]: l.rstrip('\n').split('\t') for l in open(os.path.join(dest, 'calib', 'darkfor.tsv'))
+          if not l.startswith('#')}
+    eng = {l.split('\t', 1)[0] for l in open(os.path.join(dest, 'engine-calibrated.tsv')) if not l.startswith('#')}
+    masters = [l.rstrip('\n').split('\t') for l in open(os.path.join(dest, 'calib', 'darks.tsv')) if not l.startswith('#')]
+    masters = [(m[0], m[1], m[2], float(m[3])) for m in masters if m[4] == '0,0']
+    biases = [l.rstrip('\n').split('\t') for l in open(os.path.join(dest, 'calib', 'bias.tsv')) if not l.startswith('#')]
+    shape_of = lambda rel: fits.getheader(os.path.join(dest, rel))['NAXIS1']
+    mshape = {m[0]: shape_of(m[0]) for m in masters}
+    cand = collections.defaultdict(list)          # epoch -> [(kind, path, dark row)]
+    for r in (l.rstrip('\n').split('\t') for l in open(os.path.join(dest, 'calib', 'clouds.tsv'))):
+        if r[0] == 'path' or r[0] not in df or df[r[0]][3] != '0,0':
+            continue
+        if not (CLOUD_LEVEL[0] <= float(r[4]) <= CLOUD_LEVEL[1] and int(r[6]) <= CLOUD_STARS):
+            continue
+        ep = flat_epoch(r[1], r[0].split('/')[1])
+        if ep:
+            cand[ep].append(('cloud', r[0], df[r[0]]))
+    for line in open(os.path.join(dest, 'manifest.tsv')):
+        dst, md5, kind, night, slot = line.split('\t')[:5]
+        c = cam.get((night, slot))
+        if kind != 'flat' or dst in eng or c not in ('ST8-A', 'ST8-B'):
+            continue
+        ep = flat_epoch(c, night)
+        if not ep:
+            continue
+        with fits.open(os.path.join(dest, dst)) as h:
+            u = next(x for x in h if x.header.get('NAXIS') == 2)
+            e = exposure(u.header); lev = float(np.median(u.data[::8, ::8]))
+        if e is None or not 5000 <= lev <= 40000:
+            continue
+        ms = [m for m in masters if m[1] == c and mshape[m[0]] == u.header['NAXIS1']]
+        bs = [b for b in biases if b[1] == c and b[3].startswith(str(u.header['NAXIS1']))]
+        if ms:
+            cand[ep].append(('flat', dst, _flat_dark_row(dest, dst, c, night, e, ms, bs)))
+    os.makedirs(os.path.join(dest, 'calib', 'flats'), exist_ok=True)
+    with open(os.path.join(dest, 'calib', 'flats.tsv'), 'w') as tab:
+        tab.write('# flat (1536x1024; 1530x1020 frames take [1:1021, 1:1531])\tcamera\tfrom night\tto night\t'
+                  'frames (real flats + clouds)\tnights\tpixel rms\tnoise (half vs half / 2)\n')
+        for c, a, b, ep in FLAT_EPOCHS:
+            random.seed(11)
+            real = [x for x in cand[ep] if x[0] == 'flat']; cl = [x for x in cand[ep] if x[0] == 'cloud']
+            random.shuffle(real); random.shuffle(cl)
+            pick, by = [], collections.Counter()
+            for x in real + cl:                       # real flats first, at most per_night from a night
+                n = x[1].split('/')[1]
+                if by[n] < per_night and len(pick) < nmax:
+                    pick.append(x); by[n] += 1
+            with ProcessPoolExecutor(workers) as ex:
+                st = [q for q in ex.map(_flat_one, [(dest, x[1], x[2], tabs, x[0]) for x in pick], chunksize=4)
+                      if q is not None]
+            st = np.array(st)
+            flat = np.nanmedian(st, 0)
+            core = (slice(40, 990), slice(40, 1490))
+            noise = float(np.nanstd((np.nanmedian(st[::2], 0) - np.nanmedian(st[1::2], 0))[core])) / 2
+            rel = os.path.join('calib', 'flats', f'flat-{ep}.fits')
+            h = fits.Header(); h['CAMERA'] = c; h['EPOCH'] = ep; h['FROM'] = a; h['TO'] = b
+            h['NCOMBINE'] = len(st); h['NREAL'] = sum(x[0] == 'flat' for x in pick)
+            h['FLATTYPE'] = ('pixel-to-pixel', f'frames / their {FLAT_SMOOTH} px median, stars masked')
+            fits.PrimaryHDU(flat.astype(np.float32), h).writeto(os.path.join(dest, rel), overwrite=True)
+            nreal = sum(x[0] == 'flat' for x in pick)
+            tab.write(f'{rel}\t{c}\t{a}\t{b}\t{nreal} + {len(pick) - nreal}\t{len(by)}\t'
+                      f'{float(np.nanstd(flat[core])):.4f}\t{noise:.4f}\n')
+            tab.flush()
+            print(f'{time.strftime("%F %T")} flats: {ep}: {nreal} real + {len(pick) - nreal} clouds from {len(by)} nights, '
+                  f'rms {float(np.nanstd(flat[core])):.4f}, noise {noise:.4f}', flush=True)
+
+
+def flat_for(dest, camera, night, shape):
+    """The pixel-to-pixel flat (numpy float32) of a frame of this camera, night and shape."""
+    ep = flat_epoch(camera, night)
+    if ep is None:
+        return None
+    f = _image(os.path.join(dest, 'calib', 'flats', f'flat-{ep}.fits'))
+    return f[1:1021, 1:1531] if tuple(shape) == (1020, 1530) else f
+
+
 if __name__ == '__main__':
     if len(sys.argv) >= 4 and sys.argv[1] == 'scan':
         cmd_scan(sys.argv[2], sys.argv[3:], int(os.environ.get('BARTWF_WORKERS', '2')))
+    elif len(sys.argv) == 3 and sys.argv[1] == 'cloudscan':
+        cmd_cloudscan(os.path.expanduser(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == 'flats':
+        cmd_flats(os.path.expanduser(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == 'darkfor':
         cmd_darkfor(os.path.expanduser(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == 'masterdarks':
